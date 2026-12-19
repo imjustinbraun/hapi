@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate pre-rasterized 1-bit monospace bitmap font C tables at the 6 MFD spec sizes.
+"""Generate pre-rasterized 1-bit monospace bitmap font C tables at MFD sizes.
 Zero runtime dependencies for the Pi binary.
 """
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"
-SIZES = [28, 32, 40, 56, 88, 120]
+SIZES = [16, 20, 24, 28, 32, 40, 56, 88, 120]
 # ASCII 0x20..0x7E plus spec extras: ° μ ³ ² ± · — …
 CODEPOINTS = list(range(0x20, 0x7F)) + [0x00B0, 0x03BC, 0x00B3, 0x00B2, 0x00B1, 0x00B7, 0x2014, 0x2026]
 
@@ -28,56 +28,44 @@ def main() -> None:
     face_entries = []
     for sz in SIZES:
         font = ImageFont.truetype(FONT_PATH, sz)
-        # Fixed monospace cell width ~ 0.6 * sz, height = sz
         adv = max(8, int(round(sz * 0.6)))
         cell_h = int(round(sz * 1.15))
         row_bytes = (adv + 7) // 8
         ascent, descent = font.getmetrics()
-        # Center vertically in cell_h
         y_off = max(0, (cell_h - (ascent + descent)) // 2)
 
         bitmap_bytes = []
         for cp in CODEPOINTS:
-            ch = chr(cp)
-            img = Image.new("L", (adv, cell_h), 0)
+            img = Image.new("1", (adv, cell_h), 0)
             draw = ImageDraw.Draw(img)
-            # Measure width to center slightly if wider/narrower
-            bbox = font.getbbox(ch)
-            x_off = 0
-            if bbox:
-                gw = bbox[2] - bbox[0]
-                if gw < adv:
-                    x_off = (adv - gw) // 2 - bbox[0]
-                else:
-                    x_off = -bbox[0]
-            draw.text((x_off, y_off), ch, fill=255, font=font)
+            draw.text((0, y_off), chr(cp), font=font, fill=1)
             px = img.load()
-            for y in range(cell_h):
-                for b in range(row_bytes):
+            for r in range(cell_h):
+                for rb in range(row_bytes):
                     byte = 0
                     for bit in range(8):
-                        x = b * 8 + bit
-                        if x < adv and px[x, y] >= 110:
+                        c = rb * 8 + bit
+                        if c < adv and px[c, r]:
                             byte |= (0x80 >> bit)
                     bitmap_bytes.append(byte)
 
         arr_name = f"mfd_font_bmp_{sz}"
         lines.append(f"static const uint8_t {arr_name}[{len(bitmap_bytes)}] = {{")
-        for i in range(0, len(bitmap_bytes), 20):
-            chunk = ", ".join(f"0x{b:02X}" for b in bitmap_bytes[i:i + 20])
+        for i in range(0, len(bitmap_bytes), 16):
+            chunk = ", ".join(f"0x{b:02X}" for b in bitmap_bytes[i:i + 16])
             lines.append(f"    {chunk},")
         lines.append("};")
         lines.append("")
-        face_entries.append(f"    {{ {sz}, {adv}, {cell_h}, {row_bytes}, {arr_name} }}")
+        face_entries.append(f"    {{ {sz}, {adv}, {cell_h}, {row_bytes}, {arr_name} }},")
 
     lines.append(f"const mfd_font_face_t mfd_font_faces[{len(SIZES)}] = {{")
-    lines.append(",\n".join(face_entries))
+    lines.extend(face_entries)
     lines.append("};")
     lines.append(f"const int mfd_font_num_faces = {len(SIZES)};")
     lines.append("")
 
-    out_c.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Generated {out_c} ({out_c.stat().st_size} bytes)")
+    out_c.write_text("\n".join(lines))
+    print(f"Wrote {out_c} ({out_c.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":

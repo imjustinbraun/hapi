@@ -5,12 +5,15 @@
 
 int mfd_font_size_from_name(const char *name) {
     if (!name) return 40;
-    if (strcmp(name, "fine") == 0)  return 28;
-    if (strcmp(name, "label") == 0) return 32;
-    if (strcmp(name, "body") == 0)  return 40;
-    if (strcmp(name, "value") == 0) return 56;
-    if (strcmp(name, "hero") == 0)  return 88;
-    if (strcmp(name, "giant") == 0) return 120;
+    if (strcmp(name, "micro") == 0)   return 16;
+    if (strcmp(name, "small") == 0)   return 20;
+    if (strcmp(name, "compact") == 0) return 24;
+    if (strcmp(name, "fine") == 0)    return 28;
+    if (strcmp(name, "label") == 0)   return 32;
+    if (strcmp(name, "body") == 0)    return 40;
+    if (strcmp(name, "value") == 0)   return 56;
+    if (strcmp(name, "hero") == 0)    return 88;
+    if (strcmp(name, "giant") == 0)   return 120;
     return 40;
 }
 

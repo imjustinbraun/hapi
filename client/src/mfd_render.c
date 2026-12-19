@@ -462,7 +462,7 @@ static void draw_table(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_c
 
     if (rows && rows->type == JSON_ARRAY) {
         for (size_t ri = 0; ri < rows->u.arr.len; ri++) {
-            if (y + row_h > r.y + r.h - 10) break;
+            if (y + fr->cell_h > r.y + r.h - 10) break;
             const mfd_json_val_t *row = rows->u.arr.items[ri];
             const mfd_json_val_t *cells = mfd_json_get(row, "cells");
             if (!cells) continue;
@@ -499,6 +499,243 @@ static void draw_banner(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_
     }
 }
 
+
+static void draw_tile(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    px_rect_t r = grid_rect(fb, w);
+    bool stale = is_widget_stale(w, ctx);
+    const int pad = 3;
+    int fx = r.x + pad, fy = r.y + pad, fw = r.w - pad * 2, fh = r.h - pad * 2;
+    if (fw <= 8 || fh <= 8) return;
+
+    mfd_color_t border = stale ? MFD_COL_AMBER : mfd_color_from_name(mfd_json_str(w, "border", "dim"));
+    mfd_fb_stroke_rect(fb, fx, fy, fw, fh, 1, border);
+
+    /* Top row: label (left) + optional sub badge (right) */
+    const mfd_font_face_t *fl = mfd_font_nearest(16);
+    const char *label = mfd_json_str(w, "label", "");
+    mfd_font_draw(fb, fl, fx + 8, fy + 5, label, MFD_COL_CYAN);
+
+    const char *sub = mfd_json_str(w, "sub", NULL);
+    if (sub && sub[0]) {
+        mfd_color_t sc = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(w, "sub_color", "gray"));
+        mfd_font_draw_aligned(fb, fl, fx + 8, fy + 5, fw - 16, "right", sub, sc);
+    }
+
+    /* Main value row */
+    int val_px = fh >= 150 ? 32 : (fh >= 105 ? 28 : 24);
+    const mfd_font_face_t *fv = mfd_font_nearest(val_px);
+    const mfd_font_face_t *fu = mfd_font_nearest(16);
+    const char *val = mfd_json_str(w, "val", "--");
+    const char *unit = mfd_json_str(w, "unit", "");
+    mfd_color_t vc = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(w, "color", "white"));
+    int vy = fy + 5 + fl->cell_h + 2;
+    int vx = fx + 8;
+    int adv = mfd_font_draw(fb, fv, vx, vy, val, vc);
+    if (unit && unit[0]) {
+        mfd_font_draw(fb, fu, vx + adv + 3, vy + fv->cell_h - fu->cell_h - 3, unit, MFD_COL_GRAY);
+    }
+
+    /* Optional secondary value on right (e.g. RH% beside Temp) */
+    const char *val2 = mfd_json_str(w, "val2", NULL);
+    if (val2 && val2[0]) {
+        const mfd_font_face_t *fv2 = mfd_font_nearest(fh >= 140 ? 24 : 20);
+        mfd_color_t v2c = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(w, "color2", "cyan"));
+        mfd_font_draw_aligned(fb, fv2, fx + 8, vy + (fv->cell_h - fv2->cell_h) / 2, fw - 16, "right", val2, v2c);
+    }
+
+    /* Optional bottom mini-sparkline */
+    const mfd_json_val_t *pts = mfd_json_get(w, "points");
+    if (pts && pts->type == JSON_ARRAY && pts->u.arr.len >= 2) {
+        int gx = fx + 6;
+        int gy = vy + fv->cell_h + 4;
+        int gw = fw - 12;
+        int gh = (fy + fh - 6) - gy;
+        if (gw >= 20 && gh >= 14) {
+            mfd_fb_hline(fb, gx, gy + gh, gw, MFD_COL_DIM);
+            double vmin = 1e9, vmax = -1e9;
+            size_t n = pts->u.arr.len;
+            for (size_t i = 0; i < n; i++) {
+                const mfd_json_val_t *p = pts->u.arr.items[i];
+                if (p && p->type == JSON_NUMBER) {
+                    if (p->u.n < vmin) vmin = p->u.n;
+                    if (p->u.n > vmax) vmax = p->u.n;
+                }
+            }
+            if (vmin <= vmax) {
+                double span = vmax - vmin;
+                if (span < 0.5) { vmin -= 0.5; vmax += 0.5; span = vmax - vmin; }
+                mfd_color_t sc = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(w, "spark_color", "amber"));
+                int prev_x = -1, prev_y = -1;
+                for (size_t i = 0; i < n; i++) {
+                    const mfd_json_val_t *p = pts->u.arr.items[i];
+                    if (!p || p->type != JSON_NUMBER) { prev_x = -1; continue; }
+                    int px = gx + (int)((double)i * (double)(gw - 1) / (double)(n - 1));
+                    double norm = (p->u.n - vmin) / span;
+                    if (norm < 0.0) norm = 0.0;
+                    if (norm > 1.0) norm = 1.0;
+                    int py = gy + gh - 1 - (int)(norm * (double)(gh - 2));
+                    if (prev_x >= 0) mfd_fb_line(fb, prev_x, prev_y, px, py, 2, sc);
+                    prev_x = px;
+                    prev_y = py;
+                }
+            }
+        }
+    }
+}
+
+static void draw_barchart(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    px_rect_t r = grid_rect(fb, w);
+    bool stale = is_widget_stale(w, ctx);
+    draw_frame_and_title(fb, r, mfd_json_str(w, "title", ""), stale ? MFD_COL_AMBER : MFD_COL_GRAY);
+
+    const mfd_json_val_t *bars = mfd_json_get(w, "bars");
+    if (!bars || bars->type != JSON_ARRAY || bars->u.arr.len == 0) {
+        const mfd_font_face_t *f = mfd_font_nearest(24);
+        mfd_font_draw_aligned(fb, f, r.x + 16, r.y + r.h / 2 - f->cell_h / 2, r.w - 32, "center", "NO DATA", MFD_COL_GRAY);
+        return;
+    }
+
+    const mfd_font_face_t *fl = mfd_font_nearest(16);
+    int gx = r.x + 56;
+    int gy = r.y + 54;
+    int gw = r.w - 76;
+    int gh = r.h - 94;
+    if (gw < 40 || gh < 30) return;
+
+    double max_v = mfd_json_num(w, "max", 0);
+    size_t n = bars->u.arr.len;
+    for (size_t i = 0; i < n; i++) {
+        double v = mfd_json_num(bars->u.arr.items[i], "v", 0);
+        if (v > max_v) max_v = v;
+    }
+    if (max_v < 1.0) max_v = 1.0;
+
+    /* Horizontal gridlines & Y ticks */
+    const char *unit = mfd_json_str(w, "unit", "");
+    for (int t = 0; t <= 2; t++) {
+        int ty = gy + gh - (gh * t / 2);
+        mfd_fb_dashed_hline(fb, gx, ty, gw, 4, 6, MFD_COL_DIM);
+        char lbl[24];
+        snprintf(lbl, sizeof(lbl), "%.0f%s", max_v * t / 2.0, unit);
+        mfd_font_draw_aligned(fb, fl, r.x + 10, ty - fl->cell_h / 2, 42, "right", lbl, MFD_COL_GRAY);
+    }
+    mfd_fb_hline(fb, gx, gy + gh, gw, MFD_COL_GRAY);
+
+    int slot_w = gw / (int)n;
+    int bar_w = slot_w > 16 ? (slot_w * 60 / 100) : (slot_w - 2);
+    if (bar_w > 64) bar_w = 64;
+    if (bar_w < 4) bar_w = 4;
+
+    for (size_t i = 0; i < n; i++) {
+        const mfd_json_val_t *b = bars->u.arr.items[i];
+        double v = mfd_json_num(b, "v", 0);
+        const char *lbl = mfd_json_str(b, "label", "");
+        mfd_color_t bc = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(b, "c", "cyan"));
+        int sx = gx + (int)i * slot_w;
+        int bx = sx + (slot_w - bar_w) / 2;
+        int bh = (int)((v / max_v) * (double)(gh - 4));
+        if (bh < 2 && v > 0.01) bh = 2;
+        if (bh > gh) bh = gh;
+        if (bh > 0) {
+            mfd_fb_fill_rect(fb, bx, gy + gh - bh, bar_w, bh, bc);
+        }
+        if (v > 0.05 && slot_w >= 36) {
+            char vbuf[16];
+            snprintf(vbuf, sizeof(vbuf), "%.1f", v);
+            mfd_font_draw_aligned(fb, fl, sx, gy + gh - bh - fl->cell_h - 2, slot_w, "center", vbuf, MFD_COL_WHITE);
+        }
+        if (lbl[0] && (slot_w >= 48 || (i % 2 == 0))) {
+            mfd_font_draw_aligned(fb, fl, sx, gy + gh + 6, slot_w, "center", lbl, MFD_COL_GRAY);
+        }
+    }
+    if (stale) draw_stale_tag(fb, r);
+}
+
+static void draw_forecast(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    px_rect_t r = grid_rect(fb, w);
+    bool stale = is_widget_stale(w, ctx);
+    draw_frame_and_title(fb, r, mfd_json_str(w, "title", "WEATHER"), stale ? MFD_COL_AMBER : MFD_COL_GRAY);
+
+    const mfd_json_val_t *days = mfd_json_get(w, "days");
+    if (!days || days->type != JSON_ARRAY || days->u.arr.len == 0) {
+        const mfd_font_face_t *f = mfd_font_nearest(24);
+        mfd_font_draw_aligned(fb, f, r.x + 16, r.y + r.h / 2 - f->cell_h / 2, r.w - 32, "center", "FORECAST UNAVAILABLE", MFD_COL_GRAY);
+        return;
+    }
+
+    size_t n = days->u.arr.len;
+    if (n > 7) n = 7;
+    int ix = r.x + 12;
+    int iy = r.y + 40;
+    int iw = r.w - 24;
+    int ih = r.h - 52;
+    int col_w = iw / (int)n;
+
+    const mfd_font_face_t *f_day  = mfd_font_nearest(20);
+    const mfd_font_face_t *f_hi   = mfd_font_nearest(32);
+    const mfd_font_face_t *f_lo   = mfd_font_nearest(20);
+    const mfd_font_face_t *f_cond = mfd_font_nearest(16);
+
+    for (size_t i = 0; i < n; i++) {
+        const mfd_json_val_t *d = days->u.arr.items[i];
+        int cx = ix + (int)i * col_w;
+        if (i > 0) mfd_fb_vline(fb, cx, iy + 4, ih - 8, MFD_COL_DIM);
+        mfd_color_t cc = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(d, "c", "white"));
+        mfd_font_draw_aligned(fb, f_day,  cx, iy + 4, col_w, "center", mfd_json_str(d, "day", ""), MFD_COL_CYAN);
+        mfd_font_draw_aligned(fb, f_cond, cx, iy + 32, col_w, "center", mfd_json_str(d, "cond", ""), cc);
+        mfd_font_draw_aligned(fb, f_hi,   cx, iy + 62, col_w, "center", mfd_json_str(d, "hi", "--"), stale ? MFD_COL_GRAY : MFD_COL_WHITE);
+        mfd_font_draw_aligned(fb, f_lo,   cx, iy + 104, col_w, "center", mfd_json_str(d, "lo", ""), MFD_COL_GRAY);
+    }
+    if (stale) draw_stale_tag(fb, r);
+}
+
+static void draw_video_placeholder(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    px_rect_t r = grid_rect(fb, w);
+    (void)ctx;
+    const char *title = mfd_json_str(w, "title", "CAMERA");
+    const char *status = mfd_json_str(w, "status", "connecting");
+    const char *msg = mfd_json_str(w, "message", NULL);
+    mfd_color_t border = strcmp(status, "live") == 0 ? MFD_COL_GREEN :
+                         (strcmp(status, "unavailable") == 0 ? MFD_COL_AMBER : MFD_COL_CYAN);
+    mfd_fb_stroke_rect(fb, r.x + 2, r.y + 2, r.w - 4, r.h - 4, 2, border);
+    mfd_fb_fill_rect(fb, r.x + 4, r.y + 4, r.w - 8, r.h - 8, MFD_COL_BLACK);
+
+    const mfd_font_face_t *f1 = mfd_font_nearest(32);
+    const mfd_font_face_t *f2 = mfd_font_nearest(24);
+    mfd_font_draw_aligned(fb, f1, r.x + 16, r.y + r.h / 2 - f1->cell_h - 4, r.w - 32, "center",
+                          title, MFD_COL_CYAN);
+    const char *sub = msg ? msg : (strcmp(status, "unavailable") == 0 ? "STREAM NOT CONFIGURED" : "ACQUIRING RTSP STREAM...");
+    mfd_font_draw_aligned(fb, f2, r.x + 16, r.y + r.h / 2 + 8, r.w - 32, "center",
+                          sub, strcmp(status, "unavailable") == 0 ? MFD_COL_AMBER : MFD_COL_GRAY);
+}
+
+void mfd_render_find_video(const mfd_fb_t *fb, const mfd_json_val_t *page_msg,
+                           mfd_video_slot_t *slot) {
+    memset(slot, 0, sizeof(*slot));
+    if (!page_msg) return;
+    const mfd_json_val_t *widgets = mfd_json_get(page_msg, "widgets");
+    if (!widgets || widgets->type != JSON_ARRAY) return;
+    for (size_t i = 0; i < widgets->u.arr.len; i++) {
+        const mfd_json_val_t *w = widgets->u.arr.items[i];
+        if (strcmp(mfd_json_str(w, "type", ""), "video") != 0) continue;
+        const char *url = mfd_json_str(w, "url", NULL);
+        const char *status = mfd_json_str(w, "status", "live");
+        if (!url || !url[0] || strcmp(status, "unavailable") == 0) continue;
+        px_rect_t r = grid_rect(fb, w);
+        slot->active = true;
+        strncpy(slot->url, url, sizeof(slot->url) - 1);
+        strncpy(slot->title, mfd_json_str(w, "title", "CAMERA"), sizeof(slot->title) - 1);
+        /* Interior of 4px border */
+        slot->x = r.x + 4;
+        slot->y = r.y + 4;
+        slot->w = r.w - 8;
+        slot->h = r.h - 8;
+        slot->src_w = (int)mfd_json_num(w, "src_w", 1280);
+        slot->src_h = (int)mfd_json_num(w, "src_h", 720);
+        return;
+    }
+}
+
 void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
                      const mfd_json_val_t *alerts_arr, const mfd_render_ctx_t *ctx) {
     mfd_fb_clear(fb, MFD_COL_BLACK);
@@ -515,6 +752,10 @@ void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
             else if (strcmp(t, "sparkline") == 0)   draw_sparkline(fb, w, ctx);
             else if (strcmp(t, "label") == 0)       draw_label(fb, w, ctx);
             else if (strcmp(t, "table") == 0)       draw_table(fb, w, ctx);
+            else if (strcmp(t, "tile") == 0)        draw_tile(fb, w, ctx);
+            else if (strcmp(t, "barchart") == 0)    draw_barchart(fb, w, ctx);
+            else if (strcmp(t, "forecast") == 0)    draw_forecast(fb, w, ctx);
+            else if (strcmp(t, "video") == 0)       draw_video_placeholder(fb, w, ctx);
             else if (strcmp(t, "frame") == 0)       draw_frame_and_title(fb, grid_rect(fb, w), mfd_json_str(w, "title", NULL),
                                                                          mfd_color_from_name(mfd_json_str(w, "color", "gray")));
             else if (strcmp(t, "divider") == 0) {
