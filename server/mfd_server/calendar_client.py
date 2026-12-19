@@ -68,12 +68,12 @@ def parse_ics_events(text: str, tz_name: str, now_ts: int, days_ahead: int = 7) 
             in_ev = False
             st = _parse_ics_dt(cur.get("DTSTART", ""), tz)
             if not st:
-                continue
+                return None
             start_ts, all_day = st
             et = _parse_ics_dt(cur.get("DTEND", ""), tz)
             end_ts = et[0] if et else (start_ts + (86400 if all_day else 3600))
             if end_ts < start_window or start_ts > end_window:
-                continue
+                return None
             summary = cur.get("SUMMARY", "(No title)").replace("\\,", ",").replace("\\n", " ").strip()
             location = cur.get("LOCATION", "").replace("\\,", ",").strip()
             events.append(CalendarEvent(start_ts=start_ts, end_ts=end_ts, all_day=all_day, summary=summary, location=location))
@@ -110,6 +110,44 @@ class CalendarStore:
     def uses_snapshot(self) -> bool:
         return len(self.ics_urls) == 0 and bool(self.snapshot_path)
 
+    @staticmethod
+    def _parse_snapshot_event(ev: dict, tz: ZoneInfo) -> CalendarEvent | None:
+        start = str(ev.get("start", ""))
+        all_day = bool(ev.get("all_day")) or (len(start) == 10)
+        try:
+            if all_day:
+                d = datetime.fromisoformat(start[:10]).replace(tzinfo=tz)
+                st = int(d.timestamp())
+                en = st + 86400
+                end_s = str(ev.get("end") or "")[:10]
+                if len(end_s) == 10:
+                    try:
+                        # All-day end dates are exclusive (Google convention).
+                        e_dt = datetime.fromisoformat(end_s).replace(tzinfo=tz)
+                        if int(e_dt.timestamp()) > st:
+                            en = int(e_dt.timestamp())
+                    except ValueError:
+                        pass
+            else:
+                st = int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp())
+                end = str(ev.get("end") or "")
+                en = int(datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()) if end else st + 3600
+        except ValueError:
+            return None
+        return CalendarEvent(
+            start_ts=st, end_ts=en, all_day=all_day,
+            summary=str(ev.get("summary", "(No title)")).strip(),
+            location=str(ev.get("location", "") or ""),
+            calendar=str(ev.get("calendar", "") or ""),
+        )
+
+
+    def _extra_path(self) -> Path | None:
+        if not self.snapshot_path:
+            return None
+        p = Path(self.snapshot_path)
+        return p.with_name(p.stem + "-extra" + p.suffix)
+
     def load_snapshot(self) -> None:
         """Load a local JSON snapshot written by an agent that read Google Calendar (read-only)."""
         import json
@@ -119,40 +157,39 @@ class CalendarStore:
             self.last_ok_ts = 0
             return
         mtime = path.stat().st_mtime
+        extra_p = self._extra_path()
+        if extra_p is not None and extra_p.is_file():
+            mtime += extra_p.stat().st_mtime
         if mtime == self._snap_mtime:
             return
         data = json.loads(path.read_text(encoding="utf-8"))
         tz = ZoneInfo(self.tz_name)
         out: list[CalendarEvent] = []
         for ev in data.get("events", []):
-            start = str(ev.get("start", ""))
-            all_day = bool(ev.get("all_day")) or (len(start) == 10)
+            parsed = self._parse_snapshot_event(ev, tz)
+            if parsed is not None:
+                out.append(parsed)
+        # Optional supplement: calendars missing from the main snapshot (e.g. Ripple,
+        # Chartercaptain) written to <snapshot>-extra alongside it. Events for a calendar
+        # the main snapshot already lists are ignored, so the supplement never duplicates.
+        extra = self._extra_path()
+        if extra is not None and extra.is_file():
             try:
-                if all_day:
-                    d = datetime.fromisoformat(start[:10]).replace(tzinfo=tz)
-                    st = int(d.timestamp())
-                    en = st + 86400
-                    end_s = str(ev.get("end") or "")[:10]
-                    if len(end_s) == 10:
-                        try:
-                            # All-day end dates are exclusive (Google convention).
-                            e_dt = datetime.fromisoformat(end_s).replace(tzinfo=tz)
-                            if int(e_dt.timestamp()) > st:
-                                en = int(e_dt.timestamp())
-                        except ValueError:
-                            pass
-                else:
-                    st = int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp())
-                    end = str(ev.get("end") or "")
-                    en = int(datetime.fromisoformat(end.replace("Z", "+00:00")).timestamp()) if end else st + 3600
-            except ValueError:
-                continue
-            out.append(CalendarEvent(
-                start_ts=st, end_ts=en, all_day=all_day,
-                summary=str(ev.get("summary", "(No title)")).strip(),
-                location=str(ev.get("location", "") or ""),
-                calendar=str(ev.get("calendar", "") or ""),
-            ))
+                xdata = json.loads(extra.read_text(encoding="utf-8"))
+                listed = {str(c).strip().lower() for c in data.get("calendars", [])}
+                listed |= {e.calendar.strip().lower() for e in out}
+                added = 0
+                for ev in xdata.get("events", []):
+                    if str(ev.get("calendar", "") or "").strip().lower() in listed:
+                        continue
+                    parsed = self._parse_snapshot_event(ev, tz)
+                    if parsed is not None:
+                        out.append(parsed)
+                        added += 1
+                if added:
+                    log.info("Calendar supplement merged: %d events", added)
+            except Exception as exc:
+                log.warning("Calendar supplement load failed: %s", exc)
         out.sort(key=lambda e: (e.start_ts, not e.all_day, e.summary))
         self.events = out
         gen = str(data.get("generated_at", ""))
