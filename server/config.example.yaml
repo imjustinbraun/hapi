@@ -1,0 +1,12 @@
+# Example environment configuration for mfd-server.
+# Never commit real tokens, passwords, or camera RTSP aliases.
+# Copy to /etc/mfd-server/env (chmod 600) or export in your environment.
+
+MFD_BIND_HOST=0.0.0.0
+MFD_BIND_PORT=8765
+MFD_HA_URL=http://homeassistant.local:8123
+MFD_HA_TOKEN=REPLACE_WITH_HA_LONG_LIVED_TOKEN
+# Comma-separated client_id:token pairs
+MFD_CLIENT_TOKENS=ale-office:REPLACE_WITH_CLIENT_TOKEN,tv-right:REPLACE_WITH_CLIENT_TOKEN
+MFD_TZ=America/Chicago
+MFD_HISTORY_REFRESH_S=300

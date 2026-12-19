@@ -1,0 +1,18 @@
+[Unit]
+Description=MFD Display Aggregation Server (read-only HA)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mfd
+WorkingDirectory=/opt/mfd-server
+EnvironmentFile=/etc/mfd-server/env
+ExecStart=/opt/mfd-server/.venv/bin/python -m mfd_server
+Restart=always
+RestartSec=3
+MemoryMax=256M
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
