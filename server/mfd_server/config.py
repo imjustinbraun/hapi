@@ -11,6 +11,7 @@ class CameraConfig:
     rtsp_url: str
     src_w: int = 1280
     src_h: int = 720
+    codec: str = "h264"
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ class ServerConfig:
                 if cid and tok:
                     tokens[cid] = tok
 
-        # Parse MFD_CAMERAS: semicolon-separated "id|title|rtsp_url" entries (never logged)
+        # Parse MFD_CAMERAS: semicolon-separated "id|title|rtsp_url[|codec]" entries (never logged)
         cameras: list[CameraConfig] = []
         raw_cams = os.environ.get("MFD_CAMERAS", "").strip()
         if raw_cams:
@@ -54,12 +55,15 @@ class ServerConfig:
                 entry = entry.strip()
                 if not entry:
                     continue
-                parts = entry.split("|", 2)
-                if len(parts) == 3 and parts[0].strip() and parts[2].strip():
+                # Optional 4th field: codec (h264 default, or hevc). Never logged.
+                parts = entry.split("|", 3)
+                if len(parts) >= 3 and parts[0].strip() and parts[2].strip():
+                    codec = parts[3].strip().lower() if len(parts) == 4 and parts[3].strip() else "h264"
                     cameras.append(CameraConfig(
                         cam_id=parts[0].strip(),
                         title=parts[1].strip() or parts[0].strip().upper(),
                         rtsp_url=parts[2].strip(),
+                        codec=codec if codec in ("h264", "hevc", "h265") else "h264",
                     ))
 
         raw_ics = os.environ.get("MFD_CALENDAR_ICS_URLS", "").strip()

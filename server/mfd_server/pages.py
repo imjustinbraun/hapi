@@ -87,6 +87,7 @@ PROFILES: dict[str, ClientProfile] = {
             {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "c2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
@@ -613,11 +614,13 @@ def build_page_c1(
     trello: TrelloStore | None = None,
     page_i: int = 2,
     page_n: int = 4,
+    primary_id: str | None = None,
+    page_tag: str = "c1",
 ) -> tuple[str, list[dict]]:
-    """Build C1: Direct UniFi Protect Cameras page (48x27 grid, 1920x1080)."""
+    """Build C1/C2: Direct UniFi Protect Cameras page (48x27 grid, 1920x1080)."""
     now = int(time.time())
     cam_map = {c.cam_id.lower(): c for c in cameras}
-    primary = cameras[0] if cameras else None
+    primary = cam_map.get(primary_id.lower()) if primary_id else (cameras[0] if cameras else None)
 
     widgets: list[dict] = [
         {
@@ -644,6 +647,7 @@ def build_page_c1(
             "url": primary.rtsp_url,
             "src_w": primary.src_w,
             "src_h": primary.src_h,
+            "codec": getattr(primary, "codec", "h264"),
             "status": "live",
             "ts": now,
             "stale_after_s": 600,
@@ -694,7 +698,9 @@ def build_page_c1(
         "id": "cam_note",
         "type": "label",
         "rect": [1, 22, 46, 2],
-        "text": "DIRECT PROTECT RTSP · 1280x720 H264 V4L2M2M · NO HA MIDDLEMAN",
+        "text": ("DIRECT PROTECT RTSP · 1280x720 HEVC SOFTWARE DECODE · NO HA MIDDLEMAN"
+                 if primary and getattr(primary, "codec", "h264") in ("hevc", "h265")
+                 else "DIRECT PROTECT RTSP · 1280x720 H264 V4L2M2M · NO HA MIDDLEMAN"),
         "size": "compact",
         "color": "cyan",
         "align": "left",
@@ -708,7 +714,7 @@ def build_page_c1(
         "type": "footer",
         "rect": [0, 25, 48, 2],
         "chips": _footer_chips(store, now, cameras, cal, trello),
-        "right": f"mfd v0.2 c1 · {_tz_short(tz_name)}",
+        "right": f"mfd v0.2 {page_tag} · {_tz_short(tz_name)}",
         "ts": now,
         "stale_after_s": 600,
         "stale": False,
@@ -1491,6 +1497,9 @@ def build_page(
         return build_page_d1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "c1":
         return build_page_c1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "c2":
+        return build_page_c1(store, client_id, tz_name, cameras, cal, trello, pi, pn,
+                             primary_id="back_deck", page_tag="c2")
     if page_id == "g1":
         return build_page_g1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "g2":
