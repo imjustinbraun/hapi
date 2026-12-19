@@ -132,6 +132,15 @@ class CalendarStore:
                     d = datetime.fromisoformat(start[:10]).replace(tzinfo=tz)
                     st = int(d.timestamp())
                     en = st + 86400
+                    end_s = str(ev.get("end") or "")[:10]
+                    if len(end_s) == 10:
+                        try:
+                            # All-day end dates are exclusive (Google convention).
+                            e_dt = datetime.fromisoformat(end_s).replace(tzinfo=tz)
+                            if int(e_dt.timestamp()) > st:
+                                en = int(e_dt.timestamp())
+                        except ValueError:
+                            pass
                 else:
                     st = int(datetime.fromisoformat(start.replace("Z", "+00:00")).timestamp())
                     end = str(ev.get("end") or "")

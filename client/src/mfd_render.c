@@ -736,6 +736,317 @@ void mfd_render_find_video(const mfd_fb_t *fb, const mfd_json_val_t *page_msg,
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* calgrid: pixel-positioned calendar day/week grid (Today and Week).   */
+/* Coordinates in the widget are absolute 1920x1080 pixels, matching    */
+/* the approved mockups. Layout (columns, lanes, colors) is decided by  */
+/* the server; the client paints and draws the red now-line from its    */
+/* synced clock so the line keeps moving between server updates.        */
+/* ------------------------------------------------------------------ */
+
+static mfd_color_t cg_color(const mfd_json_val_t *obj, const char *key, mfd_color_t def) {
+    const mfd_json_val_t *a = mfd_json_get(obj, key);
+    if (a && a->type == JSON_ARRAY && a->u.arr.len == 3) {
+        return mfd_rgb565((uint8_t)a->u.arr.items[0]->u.n, (uint8_t)a->u.arr.items[1]->u.n,
+                          (uint8_t)a->u.arr.items[2]->u.n);
+    }
+    if (a && a->type == JSON_STRING) return mfd_color_from_name(a->u.s);
+    return def;
+}
+
+static mfd_color_t cg_dark(mfd_color_t c) {
+    /* mockup fill = color // 5 per channel */
+    unsigned r = ((c >> 11) & 0x1F) / 5, g = ((c >> 5) & 0x3F) / 5, b = (c & 0x1F) / 5;
+    return (mfd_color_t)((r << 11) | (g << 5) | b);
+}
+
+static int cg_int(const mfd_json_val_t *o, const char *k, int def) {
+    return (int)mfd_json_num(o, k, def);
+}
+
+/* Copy s into out, truncated with an ellipsis so it fits max_w pixels. */
+static void cg_fit(const mfd_font_face_t *f, const char *s, int max_w, char *out, size_t outsz) {
+    snprintf(out, outsz, "%s", s ? s : "");
+    if (mfd_font_measure(f, out) <= max_w) return;
+    size_t len = strlen(out);
+    while (len > 0) {
+        /* step back one UTF-8 character */
+        do { len--; } while (len > 0 && ((unsigned char)out[len] & 0xC0) == 0x80);
+        out[len] = '\0';
+        char trial[200];
+        snprintf(trial, sizeof(trial), "%s\xE2\x80\xA6", out);
+        if (mfd_font_measure(f, trial) <= max_w) {
+            snprintf(out, outsz, "%s", trial);
+            return;
+        }
+    }
+    out[0] = '\0';
+}
+
+static void cg_center(mfd_fb_t *fb, const mfd_font_face_t *f, int x0, int x1, int y,
+                      const char *s, mfd_color_t col) {
+    int tw = mfd_font_measure(f, s);
+    mfd_font_draw(fb, f, x0 + ((x1 - x0) - tw) / 2, y, s, col);
+}
+
+static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    const int W = fb->width, H = fb->height;
+    const mfd_color_t CYAN = mfd_rgb565(0, 220, 230);
+    const mfd_color_t DIMC = mfd_rgb565(0, 90, 100);
+    const mfd_color_t GRID = mfd_rgb565(0, 48, 56);
+    const mfd_color_t HOUR = mfd_rgb565(0, 110, 120);
+    const mfd_color_t WHITE = mfd_rgb565(230, 230, 230);
+    const mfd_color_t AMBER = mfd_rgb565(255, 190, 40);
+    const mfd_color_t FOOT = mfd_rgb565(0, 160, 120);
+    const mfd_color_t RED = mfd_rgb565(255, 60, 60);
+
+    const mfd_font_face_t *f16 = mfd_font_nearest(16);
+    const mfd_font_face_t *f20 = mfd_font_nearest(20);
+    const mfd_font_face_t *f28 = mfd_font_nearest(28);
+
+    const char *mode = mfd_json_str(w, "mode", "today");
+    bool week = strcmp(mode, "week") == 0;
+    int start_min = cg_int(w, "start_min", 240);
+    int end_min = cg_int(w, "end_min", 1380);
+    int span = end_min - start_min;
+    if (span <= 0) return;
+
+    int gutter = 92, right = W - 16;
+    int top = week ? 150 : 118;
+    int bottom = H - 52;
+
+    /* Header */
+    mfd_fb_fill_rect(fb, 0, 62, W, 2, CYAN);
+    mfd_font_draw(fb, f28, 24, 13, mfd_json_str(w, "title", "CALENDAR"), CYAN);
+    time_t local_sec = (time_t)((int64_t)time(NULL) + ctx->time_offset_s + ctx->utc_offset_s);
+    struct tm tmv;
+    gmtime_r(&local_sec, &tmv);
+    static const char *DAYS[7] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+    static const char *MONS[12] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+    char clk[64];
+    snprintf(clk, sizeof(clk), "%s %02d %s  %02d:%02d",
+             DAYS[tmv.tm_wday % 7], tmv.tm_mday, MONS[tmv.tm_mon % 12], tmv.tm_hour, tmv.tm_min);
+    cg_center(fb, f28, 0, W, 15, clk, CYAN);
+    const char *pl = mfd_json_str(w, "page_label", "");
+    mfd_font_draw(fb, f28, W - 24 - mfd_font_measure(f28, pl), 13, pl, WHITE);
+
+    const mfd_json_val_t *cols = mfd_json_get(w, "columns");
+    int n = (cols && cols->type == JSON_ARRAY) ? (int)cols->u.arr.len : 0;
+    if (n <= 0) return;
+    if (n > 8) n = 8;
+    double col_w = (double)(W - gutter - 16) / n;
+
+    /* Column headers and separators */
+    for (int i = 0; i < n; i++) {
+        const mfd_json_val_t *c = cols->u.arr.items[i];
+        int x0 = gutter + (int)(i * col_w);
+        int x1 = gutter + (int)((i + 1) * col_w);
+        const char *lab = mfd_json_str(c, "label", "");
+        if (!week) {
+            mfd_color_t cc = cg_color(c, "color", CYAN);
+            mfd_fb_stroke_rect(fb, x0 + 4, 72, (x1 - 4) - (x0 + 4), 40, 2, cc);
+            cg_center(fb, f20, x0, x1, 80, lab, cc);
+            mfd_fb_fill_rect(fb, x0, top, 1, bottom - top, DIMC);
+        } else {
+            bool today = mfd_json_bool(c, "today", false);
+            cg_center(fb, f20, x0, x1, 76, lab, today ? AMBER : CYAN);
+            if (today) {
+                mfd_fb_fill_rect(fb, x0 + 1, top, (x1 - x0) - 1, bottom - top, mfd_rgb565(0, 14, 18));
+            }
+            mfd_fb_fill_rect(fb, x0, 72, 1, bottom - 72, DIMC);
+        }
+    }
+    mfd_fb_fill_rect(fb, gutter + (int)(n * col_w), week ? 72 : top, 1, bottom - (week ? 72 : top), DIMC);
+
+    if (week) {
+        mfd_font_draw(fb, f16, 18, 120, "ALL DAY", CYAN);
+        mfd_fb_fill_rect(fb, gutter, 146, right - gutter, 1, HOUR);
+        const mfd_json_val_t *ad = mfd_json_get(w, "allday");
+        if (ad && ad->type == JSON_ARRAY) {
+            for (size_t k = 0; k < ad->u.arr.len; k++) {
+                const mfd_json_val_t *a = ad->u.arr.items[k];
+                int col = cg_int(a, "col", 0), slot = cg_int(a, "slot", 0);
+                if (col < 0 || col >= n) continue;
+                int x0 = gutter + (int)(col * col_w);
+                int x1 = gutter + (int)((col + 1) * col_w);
+                mfd_color_t cc = cg_color(a, "color", CYAN);
+                int yy = 112 + slot * 16;
+                if (yy + 14 > 146) continue;
+                mfd_fb_fill_rect(fb, x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, cg_dark(cc));
+                mfd_fb_stroke_rect(fb, x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, 1, cc);
+                char t[160];
+                cg_fit(f16, mfd_json_str(a, "title", ""), (x1 - 6) - (x0 + 8) - 2, t, sizeof(t));
+                mfd_font_draw(fb, f16, x0 + 8, yy - 2, t, cc);
+            }
+        }
+    }
+
+    /* Time grid, 15-minute rows */
+    for (int m = start_min; m <= end_min; m += 15) {
+        int y = top + (int)((double)(m - start_min) / span * (bottom - top) + 0.5);
+        if (m % 60 == 0) {
+            mfd_fb_fill_rect(fb, gutter, y, right - gutter, 1, HOUR);
+            char lab[16];
+            snprintf(lab, sizeof(lab), "%02d:00", m / 60);
+            mfd_font_draw(fb, f16, 16, y - 9, lab, CYAN);
+        } else {
+            mfd_fb_fill_rect(fb, gutter, y, right - gutter, 1, GRID);
+        }
+    }
+
+    /* Events */
+    const mfd_json_val_t *evs = mfd_json_get(w, "events");
+    if (evs && evs->type == JSON_ARRAY) {
+        for (size_t k = 0; k < evs->u.arr.len; k++) {
+            const mfd_json_val_t *e = evs->u.arr.items[k];
+            int col = cg_int(e, "col", 0);
+            if (col < 0 || col >= n) continue;
+            int s = cg_int(e, "start_min", start_min);
+            int en = cg_int(e, "end_min", s + 30);
+            if (s < start_min) s = start_min;
+            if (en > end_min) en = end_min;
+            if (en <= start_min || s >= end_min) continue;
+            double fx0 = mfd_json_num(e, "x0", 0.0), fx1 = mfd_json_num(e, "x1", 1.0);
+            int cx0 = gutter + (int)(col * col_w);
+            int cx1 = gutter + (int)((col + 1) * col_w);
+            int x0 = cx0 + (int)(fx0 * (cx1 - cx0));
+            int x1 = cx0 + (int)(fx1 * (cx1 - cx0));
+            int y0 = top + (int)((double)(s - start_min) / span * (bottom - top) + 0.5);
+            int y1 = top + (int)((double)(en - start_min) / span * (bottom - top) + 0.5);
+            if (y1 - y0 < 8) y1 = y0 + 8;
+            mfd_color_t cc = cg_color(e, "color", CYAN);
+            int bx0 = x0 + 3, bx1 = x1 - 3, by0 = y0 + 1, by1 = y1 - 1;
+            if (bx1 - bx0 < 3 || by1 - by0 < 2) continue;
+            mfd_fb_fill_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, cg_dark(cc));
+            mfd_fb_stroke_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
+
+            bool wide = (x1 - x0) > 180;
+            const mfd_font_face_t *fe = f16;
+            int lh = wide ? 17 : 16;
+            int max_w = (x1 - 6) - (x0 + 6);
+            const char *title = mfd_json_str(e, "title", "");
+            /* word wrap, max 2 lines */
+            char lines[2][200];
+            int nl = 0;
+            char cur[200] = "";
+            const char *p = title;
+            bool overflow = false;
+            while (*p) {
+                while (*p == ' ') p++;
+                if (!*p) break;
+                const char *q = p;
+                while (*q && *q != ' ') q++;
+                char word[160];
+                size_t wl = (size_t)(q - p) < sizeof(word) - 1 ? (size_t)(q - p) : sizeof(word) - 1;
+                memcpy(word, p, wl); word[wl] = '\0';
+                char trial[200];
+                if (cur[0]) snprintf(trial, sizeof(trial), "%s %s", cur, word);
+                else snprintf(trial, sizeof(trial), "%s", word);
+                if (mfd_font_measure(fe, trial) <= max_w) {
+                    snprintf(cur, sizeof(cur), "%s", trial);
+                } else {
+                    if (cur[0]) {
+                        if (nl < 2) snprintf(lines[nl++], 200, "%s", cur);
+                        else overflow = true;
+                    }
+                    snprintf(cur, sizeof(cur), "%s", word);
+                }
+                p = q;
+            }
+            if (cur[0]) {
+                if (nl < 2) snprintf(lines[nl++], 200, "%s", cur);
+                else overflow = true;
+            }
+            if (overflow && nl == 2) {
+                char t[220];
+                snprintf(t, sizeof(t), "%s\xE2\x80\xA6", lines[1]);
+                memcpy(lines[1], t, 199); lines[1][199] = '\0';
+            }
+            int yy = y0 + 2;
+            for (int li = 0; li < nl; li++) {
+                if (yy + lh > y1 + 2 && li > 0) break;
+                char t[220];
+                cg_fit(fe, lines[li], max_w, t, sizeof(t));
+                mfd_font_draw(fb, fe, x0 + 6, yy - 1, t, cc);
+                yy += lh;
+            }
+            const char *tl = mfd_json_str(e, "time", "");
+            if (tl[0] && yy + 14 < y1) {
+                char t[64];
+                cg_fit(f16, tl, max_w, t, sizeof(t));
+                mfd_font_draw(fb, f16, x0 + 6, yy - 1, t, WHITE);
+            }
+        }
+    }
+
+    /* Empty-column notes (Today view) */
+    for (int i = 0; i < n; i++) {
+        const mfd_json_val_t *c = cols->u.arr.items[i];
+        if (!mfd_json_bool(c, "empty", false)) continue;
+        int x0 = gutter + (int)(i * col_w);
+        int x1 = gutter + (int)((i + 1) * col_w);
+        cg_center(fb, f16, x0, x1, top + 16, "NO EVENTS TODAY", DIMC);
+    }
+
+    /* All-day notes in Today columns */
+    for (int i = 0; i < n; i++) {
+        const mfd_json_val_t *c = cols->u.arr.items[i];
+        const char *note = mfd_json_str(c, "allday_note", "");
+        if (!note[0]) continue;
+        int x0 = gutter + (int)(i * col_w);
+        int x1 = gutter + (int)((i + 1) * col_w);
+        char t[160];
+        cg_fit(f16, note, (x1 - x0) - 16, t, sizeof(t));
+        cg_center(fb, f16, x0, x1, top + 4, t, cg_color(c, "color", CYAN));
+    }
+
+    /* Red now-line from the synced local clock */
+    int now_min = tmv.tm_hour * 60 + tmv.tm_min;
+    const char *today_date = mfd_json_str(w, "today_date", "");
+    char dstr[40];
+    snprintf(dstr, sizeof(dstr), "%04d-%02d-%02d", tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    bool same_day = !today_date[0] || strcmp(today_date, dstr) == 0;
+    if (same_day && now_min >= start_min && now_min <= end_min) {
+        int y = top + (int)((double)(now_min - start_min) / span * (bottom - top) + 0.5);
+        int nl_col = cg_int(w, "now_col", -1);
+        int lx = gutter, rx = right;
+        if (nl_col >= 0 && nl_col < n) {
+            lx = gutter + (int)(nl_col * col_w);
+            rx = gutter + (int)((nl_col + 1) * col_w);
+        }
+        mfd_fb_fill_rect(fb, lx, y - 1, rx - lx, 2, RED);
+        mfd_fb_fill_triangle(fb, lx - 8, y - 6, lx, y, lx - 8, y + 6, RED);
+    }
+
+    if (mfd_json_bool(w, "stale", false) || (w && is_widget_stale(w, ctx))) {
+        const char *tag = "STALE";
+        int tw = mfd_font_measure(f20, tag);
+        mfd_fb_fill_rect(fb, W - 24 - tw - 12 - 110, 16, tw + 12, f20->cell_h, AMBER);
+        mfd_font_draw(fb, f20, W - 24 - tw - 6 - 110, 16, tag, MFD_COL_BLACK);
+    }
+
+    /* Footer */
+    mfd_fb_fill_rect(fb, 0, H - 40, W, 1, DIMC);
+    mfd_font_draw(fb, f16, 24, H - 31, mfd_json_str(w, "footer", ""), FOOT);
+    const mfd_json_val_t *leg = mfd_json_get(w, "legend");
+    if (leg && leg->type == JSON_ARRAY) {
+        int x = cg_int(w, "legend_x", 620);
+        for (size_t k = 0; k < leg->u.arr.len; k++) {
+            const mfd_json_val_t *l = leg->u.arr.items[k];
+            mfd_color_t cc = cg_color(l, "color", CYAN);
+            const char *nm = mfd_json_str(l, "label", "");
+            mfd_fb_fill_rect(fb, x, H - 32, 14, 14, cc);
+            mfd_font_draw(fb, f16, x + 20, H - 34, nm, cc);
+            x += 22 + mfd_font_measure(f16, nm) + 18;
+        }
+    }
+    const char *fr = mfd_json_str(w, "footer_right", "");
+    if (fr[0]) {
+        mfd_color_t fc = cg_color(w, "footer_right_color", FOOT);
+        mfd_font_draw(fb, f16, W - 24 - mfd_font_measure(f16, fr), H - 31, fr, fc);
+    }
+}
+
 void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
                      const mfd_json_val_t *alerts_arr, const mfd_render_ctx_t *ctx) {
     mfd_fb_clear(fb, MFD_COL_BLACK);
@@ -756,6 +1067,7 @@ void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
             else if (strcmp(t, "barchart") == 0)    draw_barchart(fb, w, ctx);
             else if (strcmp(t, "forecast") == 0)    draw_forecast(fb, w, ctx);
             else if (strcmp(t, "video") == 0)       draw_video_placeholder(fb, w, ctx);
+            else if (strcmp(t, "calgrid") == 0)     draw_calgrid(fb, w, ctx);
             else if (strcmp(t, "frame") == 0)       draw_frame_and_title(fb, grid_rect(fb, w), mfd_json_str(w, "title", NULL),
                                                                          mfd_color_from_name(mfd_json_str(w, "color", "gray")));
             else if (strcmp(t, "divider") == 0) {

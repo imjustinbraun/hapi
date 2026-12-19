@@ -80,9 +80,11 @@ PROFILES: dict[str, ClientProfile] = {
     "ale-office": ClientProfile(
         profile="ale-office",
         home_page="g1",
-        # Ale's attic has one TV: rotate calendar -> cameras -> Trello locally on the client.
+        # Ale's attic has one TV: rotate calendar today -> week -> agenda -> cameras -> Trello locally.
         # d1 (House Systems) stays available via goto / the switch endpoint but is not rotated.
         pages=(
+            {"id": "g2", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
@@ -1090,6 +1092,235 @@ def build_page_h1(
     return "HOUSE STATUS", widgets
 
 
+# ---------------------------------------------------------------------------
+# Calendar Today (g2) and Week (g3) grid pages.
+# Layout mirrors the approved mockups (pixel coordinates on 1920x1080); the
+# client paints them with its "calgrid" widget.
+# ---------------------------------------------------------------------------
+
+CAL_COLUMNS: tuple[tuple[str, tuple[int, int, int]], ...] = (
+    ("ALE", (0, 200, 220)),
+    ("CHARTERCAPTAIN", (255, 176, 32)),
+    ("PERSONAL", (70, 210, 90)),
+    ("RIPPLE", (90, 150, 255)),
+)
+HOLIDAY_COLOR: tuple[int, int, int] = (220, 80, 180)
+OTHER_COLOR: tuple[int, int, int] = (170, 170, 170)
+
+# Snapshot "calendar" label (lower-case) -> Today column index. None = not shown in columns.
+CAL_LABEL_COLUMN: dict[str, int | None] = {
+    "ale": 0,
+    "chartercaptain": 1,
+    "charters": 1,
+    "justin": 2,
+    "personal": 2,
+    "justin braun - personal": 2,
+    "ripple": 3,
+    "holiday": None,
+    "holidays in united states": None,
+    "family": None,
+    "braun llano family": None,
+}
+
+GRID_START_MIN = 4 * 60
+GRID_END_MIN = 23 * 60
+
+
+def calendar_column(label: str) -> int | None:
+    """Today-view column for a snapshot calendar label; -1 for holiday/other, None to hide."""
+    key = (label or "").strip().lower()
+    if key in CAL_LABEL_COLUMN:
+        v = CAL_LABEL_COLUMN[key]
+        return -1 if v is None else v
+    if "holiday" in key:
+        return -1
+    return None
+
+
+def calendar_color(label: str) -> tuple[int, int, int]:
+    col = calendar_column(label)
+    if col is not None and col >= 0:
+        return CAL_COLUMNS[col][1]
+    if "holiday" in (label or "").lower():
+        return HOLIDAY_COLOR
+    return OTHER_COLOR
+
+
+def _assign_lanes(items: list[dict]) -> None:
+    """Place overlapping events side by side (same algorithm as the mockup)."""
+    items.sort(key=lambda e: (e["start_min"], e["end_min"], e.get("col_idx", 0)))
+    lanes_end: list[int] = []
+    placed: list[tuple[dict, int]] = []
+    for e in items:
+        lane = None
+        for li, endm in enumerate(lanes_end):
+            if e["start_min"] >= endm:
+                lane = li
+                lanes_end[li] = e["end_min"]
+                break
+        if lane is None:
+            lane = len(lanes_end)
+            lanes_end.append(e["end_min"])
+        placed.append((e, lane))
+    for e, lane in placed:
+        overlapping = [p for p in placed if not (p[0]["end_min"] <= e["start_min"] or p[0]["start_min"] >= e["end_min"])]
+        lane_count = max(p[1] for p in overlapping) + 1
+        e["x0"] = round(lane / lane_count, 4)
+        e["x1"] = round((lane + 1) / lane_count, 4)
+
+
+def _fmt_hm(dt: datetime) -> str:
+    return dt.strftime("%H:%M")
+
+
+def _day_slices(cal: CalendarStore, tz: ZoneInfo, days: list) -> tuple[dict, dict]:
+    """Split events per local day. Returns (timed[day_index] -> list, allday[day_index] -> list)."""
+    timed: dict[int, list[dict]] = {i: [] for i in range(len(days))}
+    allday: dict[int, list[dict]] = {i: [] for i in range(len(days))}
+    for ev in cal.events:
+        label = ev.calendar or ""
+        col = calendar_column(label)
+        if col is None:
+            continue
+        sdt = datetime.fromtimestamp(ev.start_ts, tz=tz)
+        edt = datetime.fromtimestamp(ev.end_ts, tz=tz)
+        for i, day in enumerate(days):
+            day_start = datetime(day.year, day.month, day.day, tzinfo=tz)
+            day_end = day_start + timedelta(days=1)
+            if ev.all_day:
+                last = (edt - timedelta(seconds=1)).date() if edt > sdt else sdt.date()
+                if sdt.date() <= day <= last:
+                    allday[i].append({"label": label, "col_idx": col, "title": _ascii_display(ev.summary).strip()})
+                continue
+            if ev.end_ts <= ev.start_ts:
+                edt = sdt + timedelta(minutes=30)
+            if edt <= day_start or sdt >= day_end:
+                continue
+            s_clip = max(sdt, day_start)
+            e_clip = min(edt, day_end)
+            sm = int((s_clip - day_start).total_seconds() // 60)
+            em = int((e_clip - day_start).total_seconds() // 60)
+            if e_clip >= day_end:
+                em = 24 * 60
+            if em <= GRID_START_MIN or sm >= GRID_END_MIN:
+                continue
+            end_label = "24:00" if edt >= day_end and edt.date() != day else _fmt_hm(edt)
+            timed[i].append({
+                "label": label,
+                "col_idx": col,
+                "start_min": sm,
+                "end_min": max(em, sm + 5),
+                "title": _ascii_display(ev.summary).strip(),
+                "time": f"{_fmt_hm(sdt)}-{end_label}",
+                "color": list(calendar_color(label)),
+            })
+    return timed, allday
+
+
+def _cal_footer_right(cal: CalendarStore | None, now: int, tz_name: str) -> str:
+    if not cal or not cal.configured:
+        return "CALENDAR UNAVAILABLE"
+    note = _snapshot_note(cal, now, tz_name)
+    if cal.last_error:
+        return "CALENDAR DATA ERROR"
+    return note
+
+
+def _build_calgrid_page(mode: str, cal: CalendarStore | None, tz_name: str) -> tuple[str, list[dict]]:
+    now = int(time.time())
+    tz = ZoneInfo(tz_name)
+    today = datetime.fromtimestamp(now, tz=tz).date()
+    widget: dict = {
+        "id": f"cal_{mode}",
+        "type": "calgrid",
+        "mode": mode,
+        "start_min": GRID_START_MIN,
+        "end_min": GRID_END_MIN,
+        "today_date": today.isoformat(),
+        "columns": [],
+        "events": [],
+        "allday": [],
+        "footer_right": _cal_footer_right(cal, now, tz_name),
+        "ts": int(getattr(cal, "snapshot_generated_ts", 0) or now) if cal else now,
+        "stale_after_s": 3 * 3600,
+        "stale": bool(cal.last_error) if cal else True,
+    }
+    store_ok = bool(cal and cal.configured)
+    if mode == "today":
+        days = [today]
+        widget["title"] = "GAIA GARDENS  \u00b7  CALENDAR  \u00b7  TODAY"
+        widget["page_label"] = "TODAY"
+        widget["now_col"] = -1
+        widget["footer"] = "4:00 AM - 11:00 PM   \u00b7   15 MIN ROWS   \u00b7   RED LINE IS NOW"
+        cols = [{"label": n, "color": list(c), "empty": False} for n, c in CAL_COLUMNS]
+    else:
+        days = [today + timedelta(days=i) for i in range(7)]
+        widget["title"] = "GAIA GARDENS  \u00b7  CALENDAR  \u00b7  WEEK"
+        widget["page_label"] = "WEEK"
+        widget["now_col"] = 0
+        widget["footer"] = "COLUMNS ARE DAYS, STARTING TODAY    \u00b7    4:00 AM - 11:00 PM    \u00b7    COLOR = CALENDAR"
+        widget["legend"] = [{"label": n, "color": list(c)} for n, c in CAL_COLUMNS]
+        widget["legend_x"] = 620
+        cols = [{"label": d.strftime("%a %d").upper(), "today": i == 0} for i, d in enumerate(days)]
+
+    if store_ok:
+        timed, allday = _day_slices(cal, tz, days)
+        if mode == "today":
+            per_col: dict[int, list[dict]] = {i: [] for i in range(4)}
+            for e in timed[0]:
+                if e["col_idx"] is None or e["col_idx"] < 0:
+                    continue
+                e = dict(e)
+                e["col"] = e["col_idx"]
+                per_col[e["col"]].append(e)
+            notes: dict[int, list[str]] = {i: [] for i in range(4)}
+            for a in allday[0]:
+                if a["col_idx"] is not None and a["col_idx"] >= 0:
+                    notes[a["col_idx"]].append(a["title"])
+            for ci in range(4):
+                _assign_lanes(per_col[ci])
+                widget["events"].extend(per_col[ci])
+                cols[ci]["empty"] = not per_col[ci] and not notes[ci]
+                if notes[ci]:
+                    cols[ci]["allday_note"] = "ALL DAY: " + ", ".join(notes[ci])
+        else:
+            for di in range(7):
+                items = []
+                for e in timed[di]:
+                    e = dict(e)
+                    e["col"] = di
+                    e.pop("time", None)
+                    items.append(e)
+                _assign_lanes(items)
+                widget["events"].extend(items)
+                seen: set[tuple[str, str]] = set()
+                slot = 0
+                for a in allday[di]:
+                    key = (a["label"].lower(), a["title"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    widget["allday"].append({"col": di, "slot": slot, "title": a["title"],
+                                             "color": list(calendar_color(a["label"]))})
+                    slot += 1
+    for e in widget["events"]:
+        e.pop("label", None)
+        e.pop("col_idx", None)
+    widget["columns"] = cols
+    title = "CALENDAR TODAY" if mode == "today" else "CALENDAR WEEK"
+    return title, [widget]
+
+
+def build_page_g2(store, client_id, tz_name, cameras=(), cal=None, trello=None, page_i=1, page_n=1):
+    """G2: Calendar Today grid, one column per calendar (read-only)."""
+    return _build_calgrid_page("today", cal, tz_name)
+
+
+def build_page_g3(store, client_id, tz_name, cameras=(), cal=None, trello=None, page_i=1, page_n=1):
+    """G3: Calendar Week grid, one column per day starting today (read-only)."""
+    return _build_calgrid_page("week", cal, tz_name)
+
+
 def build_page(
     page_id: str,
     store: HAStore,
@@ -1113,6 +1344,10 @@ def build_page(
         return build_page_c1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "g1":
         return build_page_g1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "g2":
+        return build_page_g2(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "g3":
+        return build_page_g3(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "t1":
         return build_page_t1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "a1":
