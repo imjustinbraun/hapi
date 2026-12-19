@@ -39,7 +39,7 @@ DENSE_ROOMS: tuple[tuple[str, str, str, str | None, str | None], ...] = (
     ("SE GUEST", "sensor.wn1820b_temperature_1", "sensor.wn1820b_humidity_1", None, None),
     ("SW GUEST", "sensor.wn1820b_temperature_5", "sensor.wn1820b_humidity_5", None, None),
     ("ATTIC", "sensor.wn1820b_temperature_3", "sensor.wn1820b_humidity_3", None, None),
-    ("MASTER BED", "sensor.master_bedroom_aqm_temperature_clean", "sensor.master_bedroom_aqm_humidity_clean", "co2", "sensor.master_bedroom_aqm_co2_clean"),
+    ("MASTER BED", "sensor.master_bedroom_aqm_temperature_clean", "sensor.master_bedroom_aqm_humidity_clean", "master_air", None),
     ("LIVING RM", "sensor.living_room_temperature", "sensor.living_room_humidity", "pm", "sensor.living_room_aqm_pm25"),
     ("OFFICE", "sensor.office_aqm_temperature", "sensor.office_aqm_humidity", "pm", "sensor.office_aqm_pm25"),
     ("GARAGE", "sensor.wn1820b_temperature_4", "sensor.wn1820b_humidity_4", None, None),
@@ -79,14 +79,16 @@ class ClientProfile:
 PROFILES: dict[str, ClientProfile] = {
     "ale-office": ClientProfile(
         profile="ale-office",
-        home_page="d1",
+        home_page="g1",
+        # Ale's attic has one TV: rotate calendar -> cameras -> Trello locally on the client.
+        # d1 (House Systems) stays available via goto / the switch endpoint but is not rotated.
         pages=(
-            {"id": "d1", "dwell_s": 60, "enabled": True},
-            {"id": "c1", "dwell_s": 45, "enabled": True},
-            {"id": "g1", "dwell_s": 30, "enabled": True},
-            {"id": "t1", "dwell_s": 30, "enabled": True},
-            {"id": "a1", "dwell_s": 30, "enabled": True},
-            {"id": "h1", "dwell_s": 30, "enabled": True},
+            {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
+            {"id": "a1", "dwell_s": 30, "enabled": True, "rotate": False},
+            {"id": "h1", "dwell_s": 30, "enabled": True, "rotate": False},
         ),
         min_font_px=16,
         max_streams=1,
@@ -110,6 +112,11 @@ PROFILES: dict[str, ClientProfile] = {
 
 def get_profile(client_id: str) -> ClientProfile:
     return PROFILES.get(client_id, PROFILES["ale-office"])
+
+
+def rotation_page_ids(prof: ClientProfile) -> list[str]:
+    """Pages the client rotates through locally, in order."""
+    return [p["id"] for p in prof.pages if p.get("enabled", True) and p.get("rotate", False)]
 
 
 def _ha_chip(store: HAStore, now: int) -> dict:
@@ -334,7 +341,29 @@ def build_page_d1(
         rh = store.get_float(rh_eid)
         sub_txt = ""
         sub_col = "gray"
-        if sub_kind and sub_eid:
+        if sub_kind == "master_air":
+            # Master AQM "clean" sensors drop to unavailable during AQM power cycles;
+            # fall back to the raw AQM readings so temp/RH/CO2 stay live.
+            if t is None:
+                t = store.get_float("sensor.master_bedroom_aqm_temperature")
+            if rh is None:
+                rh = store.get_float("sensor.master_bedroom_aqm_humidity")
+            pm = store.get_float("sensor.core_600s_series_pm2_5")
+            co2v = store.get_float("sensor.master_bedroom_aqm_co2_clean")
+            if co2v is None:
+                co2v = store.get_float("sensor.master_bedroom_aqm_co2")
+            pm_s = f"PM{round(pm)}" if pm is not None else "PM-"
+            co2_s = f"CO2 {round(co2v)}" if co2v is not None else "CO2 -"
+            sub_txt = f"{pm_s} {co2_s}"
+            if pm is None and co2v is None:
+                sub_col = "gray"
+            elif (pm is not None and pm >= 35) or (co2v is not None and co2v >= 1200):
+                sub_col = "red"
+            elif (pm is not None and pm >= 15) or (co2v is not None and co2v >= 900):
+                sub_col = "amber"
+            else:
+                sub_col = "green"
+        elif sub_kind and sub_eid:
             sv = store.get_float(sub_eid)
             if sv is not None:
                 if sub_kind == "co2":
@@ -345,6 +374,8 @@ def build_page_d1(
                     sub_col = "red" if sv >= 35 else ("amber" if sv >= 15 else "green")
 
         pts = store.spark_compact(t_eid, buckets=32)
+        if sub_kind == "master_air" and not any(v is not None for v in pts):
+            pts = store.spark_compact("sensor.master_bedroom_aqm_temperature", buckets=32)
         widgets.append({
             "id": f"rm_{idx}",
             "type": "tile",
@@ -1069,7 +1100,11 @@ def build_page(
     trello: TrelloStore | None = None,
 ) -> tuple[str, list[dict]]:
     prof = get_profile(client_id)
-    page_ids = [p["id"] for p in prof.pages]
+    rot_ids = rotation_page_ids(prof)
+    if page_id in rot_ids:
+        page_ids = rot_ids
+    else:
+        page_ids = [p["id"] for p in prof.pages if p.get("enabled", True)]
     pi = (page_ids.index(page_id) + 1) if page_id in page_ids else 1
     pn = max(1, len(page_ids))
     if page_id == "d1":
