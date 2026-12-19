@@ -732,6 +732,7 @@ void mfd_render_find_video(const mfd_fb_t *fb, const mfd_json_val_t *page_msg,
         slot->h = r.h - 8;
         slot->src_w = (int)mfd_json_num(w, "src_w", 1280);
         slot->src_h = (int)mfd_json_num(w, "src_h", 720);
+        snprintf(slot->codec, sizeof(slot->codec), "%s", mfd_json_str(w, "codec", "h264"));
         return;
     }
 }

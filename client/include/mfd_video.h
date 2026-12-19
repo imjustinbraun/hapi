@@ -15,6 +15,7 @@ typedef struct {
     int       pipe_fd;
     char      url[512];
     char      title[128];
+    char      codec[16];
     int       dst_x, dst_y, dst_w, dst_h;
     int       src_w, src_h;
     uint8_t  *frame_buf;
@@ -29,6 +30,8 @@ typedef struct {
     int       last_fps;
     uint64_t  total_frames;
     bool      has_frame;
+    uint64_t  shown_frames;
+    time_t    shown_window_ts;
 } mfd_video_t;
 
 void mfd_video_init(mfd_video_t *v);

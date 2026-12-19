@@ -54,6 +54,8 @@ void mfd_video_stop(mfd_video_t *v) {
     v->frame_got = 0;
     v->has_frame = false;
     v->url[0] = '\0';
+    v->shown_frames = 0;
+    v->shown_window_ts = 0;
 }
 
 static int start_ffmpeg(mfd_video_t *v) {
@@ -77,24 +79,26 @@ static int start_ffmpeg(mfd_video_t *v) {
             dup2(dn, STDERR_FILENO);
             if (dn > 2) close(dn);
         }
-        /* Direct Protect RTSP decode using Pi V4L2 M2M hardware H.264 decoder.
+        /* Direct Protect RTSP decode. H.264 uses the Pi V4L2 M2M hardware decoder;
+         * HEVC (no usable hardware decoder on the Pi 3) uses the software decoder.
          * Never log v->url (contains stream alias). */
-        char *argv[] = {
-            "ffmpeg",
-            "-loglevel", "error",
-            "-nostdin",
-            "-rtsp_transport", "tcp",
-            "-fflags", "nobuffer",
-            "-flags", "low_delay",
+        bool hevc = (strcmp(v->codec, "hevc") == 0 || strcmp(v->codec, "h265") == 0);
+        char *argv_hw[] = {
+            "ffmpeg", "-loglevel", "error", "-nostdin",
+            "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
             "-c:v", "h264_v4l2m2m",
             "-i", v->url,
-            "-an", "-sn",
-            "-f", "rawvideo",
-            "-pix_fmt", "yuv420p",
-            "-",
-            NULL
+            "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-", NULL
         };
-        execvp("ffmpeg", argv);
+        char *argv_sw[] = {
+            "ffmpeg", "-loglevel", "error", "-nostdin",
+            "-rtsp_transport", "tcp", "-fflags", "nobuffer", "-flags", "low_delay",
+            "-threads", "3",
+            "-c:v", "hevc",
+            "-i", v->url,
+            "-an", "-sn", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-", NULL
+        };
+        execvp("ffmpeg", hevc ? argv_sw : argv_hw);
         _exit(127);
     }
 
@@ -107,8 +111,9 @@ static int start_ffmpeg(mfd_video_t *v) {
     v->frame_got = 0;
     v->fps_window_ts = time(NULL);
     v->fps_frames = 0;
-    fprintf(stderr, "mfd-video: started ffmpeg pid=%d (%dx%d -> %dx%d)\n",
-            (int)pid, v->src_w, v->src_h, v->dst_w, v->dst_h);
+    fprintf(stderr, "mfd-video: started ffmpeg pid=%d (%dx%d -> %dx%d, %s)\n",
+            (int)pid, v->src_w, v->src_h, v->dst_w, v->dst_h,
+            (strcmp(v->codec, "hevc") == 0 || strcmp(v->codec, "h265") == 0) ? "hevc software" : "h264 hw");
     return 0;
 }
 
@@ -144,6 +149,7 @@ void mfd_video_sync(mfd_video_t *v, const mfd_video_slot_t *slot) {
     }
 
     bool same = (strcmp(v->url, slot->url) == 0 &&
+                 strcmp(v->codec, slot->codec[0] ? slot->codec : "h264") == 0 &&
                  v->src_w == slot->src_w && v->src_h == slot->src_h &&
                  v->dst_x == slot->x && v->dst_y == slot->y &&
                  v->dst_w == slot->w && v->dst_h == slot->h);
@@ -158,6 +164,7 @@ void mfd_video_sync(mfd_video_t *v, const mfd_video_slot_t *slot) {
     v->url[sizeof(v->url) - 1] = '\0';
     strncpy(v->title, slot->title, sizeof(v->title) - 1);
     v->title[sizeof(v->title) - 1] = '\0';
+    snprintf(v->codec, sizeof(v->codec), "%s", slot->codec[0] ? slot->codec : "h264");
     v->dst_x = slot->x;
     v->dst_y = slot->y;
     v->dst_w = slot->w;
@@ -290,6 +297,16 @@ bool mfd_video_poll(mfd_video_t *v, mfd_fb_t *fb) {
 
     if (got_frame) {
         mfd_video_reblit(v, fb);
+        v->shown_frames++;
+        time_t now2 = time(NULL);
+        if (v->shown_window_ts == 0) v->shown_window_ts = now2;
+        if (now2 - v->shown_window_ts >= 10) {
+            fprintf(stderr, "mfd-video: displayed %.1f fps over %ds (%s)\n",
+                    (double)v->shown_frames / (double)(now2 - v->shown_window_ts),
+                    (int)(now2 - v->shown_window_ts), v->codec[0] ? v->codec : "h264");
+            v->shown_frames = 0;
+            v->shown_window_ts = now2;
+        }
     }
     return got_frame;
 }

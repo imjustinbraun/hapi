@@ -20,6 +20,7 @@ typedef struct {
     char title[128];
     int  x, y, w, h;        /* interior pixel rect for video blit */
     int  src_w, src_h;      /* source stream dimensions (e.g. 1280x720) */
+    char codec[16];         /* "h264" (default, HW) or "hevc" (software) */
 } mfd_video_slot_t;
 
 /* Render a full protocol v1 "page" JSON object onto fb (48x27 grid). */
