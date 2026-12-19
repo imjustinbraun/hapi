@@ -47,8 +47,8 @@ def msg_config(
     }
 
 
-def msg_page(page_id: str, rev: int, title: str, widgets: list[dict]) -> dict:
-    return {
+def msg_page(page_id: str, rev: int, title: str, widgets: list[dict], background: bool = False) -> dict:
+    msg = {
         "v": PROTO_VERSION,
         "t": "page",
         "page_id": page_id,
@@ -56,6 +56,14 @@ def msg_page(page_id: str, rev: int, title: str, widgets: list[dict]) -> dict:
         "title": title,
         "widgets": widgets,
     }
+    if background:
+        # Sent only to fill the client's local page cache (rotation); never changes the shown page.
+        msg["background"] = True
+    return msg
+
+
+def msg_goto(page_id: str, hold_s: int = 0) -> dict:
+    return {"v": PROTO_VERSION, "t": "goto", "page_id": page_id, "hold_s": hold_s}
 
 
 def msg_patch(page_id: str, rev: int, ops: list[dict]) -> dict:

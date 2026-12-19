@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <stdint.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
@@ -46,6 +47,89 @@ static void apply_patch(mfd_json_val_t *page, const mfd_json_val_t *patch) {
             }
         }
     }
+}
+
+
+#define MAX_PAGES 12
+#define MAX_ROT 8
+
+static char video_page_id[64] = "";
+
+typedef struct {
+    char id[64];
+    mfd_json_val_t *msg;
+    int rev;
+} page_cache_t;
+
+typedef struct {
+    int n;
+    char ids[MAX_ROT][64];
+    int dwell[MAX_ROT];
+    int idx;
+    int64_t next_ms;
+    bool held;
+    int64_t hold_until_ms;
+    bool locked;
+} rotation_t;
+
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static page_cache_t *cache_find(page_cache_t *cache, const char *id) {
+    if (!id || !id[0]) return NULL;
+    for (int i = 0; i < MAX_PAGES; i++) {
+        if (cache[i].id[0] && strcmp(cache[i].id, id) == 0) return &cache[i];
+    }
+    return NULL;
+}
+
+static page_cache_t *cache_slot(page_cache_t *cache, const char *id) {
+    page_cache_t *e = cache_find(cache, id);
+    if (e) return e;
+    if (!id || !id[0]) return NULL;
+    for (int i = 0; i < MAX_PAGES; i++) {
+        if (!cache[i].id[0]) {
+            snprintf(cache[i].id, sizeof(cache[i].id), "%s", id);
+            return &cache[i];
+        }
+    }
+    return NULL;
+}
+
+static int rotation_index(const rotation_t *rot, const char *id) {
+    for (int i = 0; i < rot->n; i++) {
+        if (strcmp(rot->ids[i], id) == 0) return i;
+    }
+    return -1;
+}
+
+/* config.pages: [{id, dwell_s, enabled, rotate}]. Only entries with rotate=true join the rotation. */
+static void rotation_load_config(rotation_t *rot, const mfd_json_val_t *cfg) {
+    const mfd_json_val_t *pages = mfd_json_get(cfg, "pages");
+    if (!pages || pages->type != JSON_ARRAY) return;
+    char prev[64] = "";
+    if (rot->n > 0) snprintf(prev, sizeof(prev), "%s", rot->ids[rot->idx]);
+    rot->n = 0;
+    for (size_t i = 0; i < pages->u.arr.len && rot->n < MAX_ROT; i++) {
+        const mfd_json_val_t *p = pages->u.arr.items[i];
+        if (!p || p->type != JSON_OBJECT) continue;
+        if (!mfd_json_bool(p, "enabled", true)) continue;
+        if (!mfd_json_bool(p, "rotate", false)) continue;
+        const char *id = mfd_json_str(p, "id", "");
+        if (!id[0]) continue;
+        int dwell = (int)mfd_json_num(p, "dwell_s", 25);
+        if (dwell < 5) dwell = 5;
+        if (dwell > 600) dwell = 600;
+        snprintf(rot->ids[rot->n], sizeof(rot->ids[rot->n]), "%s", id);
+        rot->ids[rot->n][sizeof(rot->ids[rot->n]) - 1] = '\0';
+        rot->dwell[rot->n] = dwell;
+        rot->n++;
+    }
+    int pi = rotation_index(rot, prev);
+    rot->idx = pi >= 0 ? pi : 0;
 }
 
 int main(int argc, char **argv) {
@@ -97,72 +181,79 @@ int main(int argc, char **argv) {
     mfd_video_init(&video);
 
     mfd_render_ctx_t ctx = { .time_offset_s = 0, .utc_offset_s = -21600, .link_down = true, .flash_on = true };
-    mfd_json_val_t *cur_page = NULL;
     mfd_json_val_t *alerts = NULL;
-    int cur_rev = 0;
-    char cur_page_id[64] = "";
     time_t started = time(NULL);
     time_t last_status = 0;
-    time_t last_redraw = 0;
     int backoff_s = 1;
+
+    /* Page cache + local rotation state (persists across reconnects) */
+    page_cache_t cache[MAX_PAGES];
+    memset(cache, 0, sizeof(cache));
+    rotation_t rot;
+    memset(&rot, 0, sizeof(rot));
+    char shown_id[64] = "";
+    bool shown_valid = false;     /* shown page chosen (rotation started or goto) */
+    bool dirty = true;
+    int64_t last_draw_ms = 0;
+    int64_t last_flash_ms = 0;
 
     while (!g_stop) {
         mfd_ws_t ws;
+        bool connected = false;
         fprintf(stderr, "mfd-client: connecting to %s as %s...\n", ws_url, client_id);
-        if (mfd_ws_connect(&ws, ws_url, 5000) < 0) {
+        if (mfd_ws_connect(&ws, ws_url, 5000) == 0) {
+            char hello[1024];
+            snprintf(hello, sizeof(hello),
+                     "{\"v\":1,\"t\":\"hello\",\"client_id\":\"%s\",\"token\":\"%s\",\"proto\":1,"
+                     "\"build\":\"mfd-client-c-0.3\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
+                     "\"caps\":{\"video\":[\"h264\"],\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
+                     client_id, token, fb.width, fb.height);
+            if (mfd_ws_send_text(&ws, hello, strlen(hello)) == 0) {
+                connected = true;
+                backoff_s = 1;
+                ctx.link_down = false;
+                fprintf(stderr, "mfd-client: connected and sent hello\n");
+            } else {
+                mfd_ws_close(&ws);
+            }
+        }
+        if (!connected) {
             ctx.link_down = true;
-            mfd_video_stop(&video);
-            if (cur_page) {
-                mfd_render_page(&fb, cur_page, alerts, &ctx);
-                mfd_fb_present(&fb);
-            }
             fprintf(stderr, "mfd-client: connect failed, retrying in %ds\n", backoff_s);
-            sleep((unsigned int)backoff_s);
-            backoff_s = backoff_s < 30 ? backoff_s * 2 : 30;
-            continue;
         }
 
-        backoff_s = 1;
-        ctx.link_down = false;
+        /* Session loop: also runs (drawing + rotating cached pages) while disconnected. */
+        int64_t retry_at = mono_ms() + (int64_t)backoff_s * 1000;
+        if (!connected) backoff_s = backoff_s < 30 ? backoff_s * 2 : 30;
 
-        /* Send protocol v1 hello (token never logged) */
-        char hello[1024];
-        snprintf(hello, sizeof(hello),
-                 "{\"v\":1,\"t\":\"hello\",\"client_id\":\"%s\",\"token\":\"%s\",\"proto\":1,"
-                 "\"build\":\"mfd-client-c-0.2\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
-                 "\"caps\":{\"video\":[\"h264\"],\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
-                 client_id, token, fb.width, fb.height);
-        if (mfd_ws_send_text(&ws, hello, strlen(hello)) < 0) {
-            mfd_ws_close(&ws);
-            continue;
-        }
-        fprintf(stderr, "mfd-client: connected and sent hello\n");
+        while (!g_stop) {
+            int64_t now_ms = mono_ms();
+            if (!connected && now_ms >= retry_at) break;
 
-        while (!g_stop && ws.connected) {
-            /* Multiplex websocket fd and optional ffmpeg video pipe fd via poll() */
             struct pollfd pfds[2];
-            nfds_t nfds = 1;
-            pfds[0].fd = ws.fd;
-            pfds[0].events = POLLIN;
-            pfds[0].revents = 0;
-            if (video.pipe_fd >= 0) {
-                pfds[1].fd = video.pipe_fd;
-                pfds[1].events = POLLIN;
-                pfds[1].revents = 0;
-                nfds = 2;
+            nfds_t nfds = 0;
+            if (connected) {
+                pfds[nfds].fd = ws.fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
             }
+            if (video.pipe_fd >= 0) {
+                pfds[nfds].fd = video.pipe_fd;
+                pfds[nfds].events = POLLIN;
+                pfds[nfds].revents = 0;
+                nfds++;
+            }
+            int timeout_ms = video.pipe_fd >= 0 ? 50 : 250;
+            int pr = nfds ? poll(pfds, nfds, timeout_ms) : (poll(NULL, 0, timeout_ms), 0);
 
-            int pr = poll(pfds, nfds, video.pipe_fd >= 0 ? 50 : 1000);
-            bool dirty = false;
-
-            if (pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
+            if (connected && pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
                 char *msg_str = NULL;
                 int r = mfd_ws_recv_text(&ws, &msg_str, 50);
-                if (r < 0) break;
+                if (r < 0) { free(msg_str); break; }
 
                 if (r > 0 && msg_str) {
                     mfd_json_val_t *m = mfd_json_parse(msg_str);
-                    free(msg_str);
                     if (m) {
                         const char *t = mfd_json_str(m, "t", "");
                         if (strcmp(t, "config") == 0) {
@@ -172,6 +263,18 @@ int main(int argc, char **argv) {
                                 if (ems > 0) ctx.time_offset_s = (int64_t)(ems / 1000.0) - (int64_t)time(NULL);
                                 ctx.utc_offset_s = (int)mfd_json_num(clk, "utc_offset_s", -21600);
                             }
+                            rotation_load_config(&rot, m);
+                            rot.locked = false;
+                            rot.held = false;
+                            fprintf(stderr, "mfd-client: config rotation pages=%d\n", rot.n);
+                            if (!shown_valid && rot.n > 0) {
+                                /* start local rotation at the first rotation page */
+                                snprintf(shown_id, sizeof(shown_id), "%s", rot.ids[0]);
+                                rot.idx = 0;
+                                rot.next_ms = mono_ms() + (int64_t)rot.dwell[0] * 1000;
+                                shown_valid = true;
+                            }
+                            dirty = true;
                             mfd_json_free(m);
                         } else if (strcmp(t, "time") == 0) {
                             double ems = mfd_json_num(m, "epoch_ms", 0);
@@ -185,31 +288,64 @@ int main(int argc, char **argv) {
                             mfd_ws_send_text(&ws, pong, strlen(pong));
                             mfd_json_free(m);
                         } else if (strcmp(t, "page") == 0) {
-                            mfd_json_free(cur_page);
-                            cur_page = m;
-                            cur_rev = (int)mfd_json_num(m, "rev", 1);
-                            strncpy(cur_page_id, mfd_json_str(m, "page_id", ""), sizeof(cur_page_id) - 1);
-                            dirty = true;
-                            fprintf(stderr, "mfd-client: received page %s rev=%d\n", cur_page_id, cur_rev);
-                            mfd_video_slot_t slot;
-                            mfd_render_find_video(&fb, cur_page, &slot);
-                            mfd_video_sync(&video, &slot);
+                            const char *pid = mfd_json_str(m, "page_id", "");
+                            page_cache_t *e = cache_slot(&cache[0], pid);
+                            if (e) {
+                                mfd_json_free(e->msg);
+                                e->msg = m;
+                                e->rev = (int)mfd_json_num(m, "rev", 1);
+                                fprintf(stderr, "mfd-client: received page %s rev=%d%s\n", e->id, e->rev,
+                                        mfd_json_bool(m, "background", false) ? " (cache)" : "");
+                                if (!shown_valid) {
+                                    snprintf(shown_id, sizeof(shown_id), "%s", e->id);
+                                    shown_id[sizeof(shown_id) - 1] = '\0';
+                                    shown_valid = true;
+                                }
+                                if (strcmp(e->id, shown_id) == 0) {
+                                    dirty = true;
+                                    mfd_video_slot_t slot;
+                                    mfd_render_find_video(&fb, e->msg, &slot);
+                                    mfd_video_sync(&video, &slot);
+                                }
+                            } else {
+                                mfd_json_free(m);
+                            }
                         } else if (strcmp(t, "patch") == 0) {
                             const char *pid = mfd_json_str(m, "page_id", "");
                             int rev = (int)mfd_json_num(m, "rev", 0);
-                            if (cur_page && strcmp(pid, cur_page_id) == 0 && rev == cur_rev + 1) {
-                                apply_patch(cur_page, m);
-                                cur_rev = rev;
-                                dirty = true;
-                                mfd_video_slot_t slot;
-                                mfd_render_find_video(&fb, cur_page, &slot);
-                                mfd_video_sync(&video, &slot);
-                            } else if (cur_page) {
+                            page_cache_t *e = cache_find(&cache[0], pid);
+                            if (e && e->msg && rev == e->rev + 1) {
+                                apply_patch(e->msg, m);
+                                e->rev = rev;
+                                if (strcmp(pid, shown_id) == 0) {
+                                    dirty = true;
+                                    mfd_video_slot_t slot;
+                                    mfd_render_find_video(&fb, e->msg, &slot);
+                                    mfd_video_sync(&video, &slot);
+                                }
+                            } else {
                                 char resync[160];
                                 snprintf(resync, sizeof(resync),
                                          "{\"v\":1,\"t\":\"resync\",\"page_id\":\"%s\",\"have_rev\":%d}",
-                                         cur_page_id, cur_rev);
+                                         pid, (e && e->msg) ? e->rev : 0);
                                 mfd_ws_send_text(&ws, resync, strlen(resync));
+                            }
+                            mfd_json_free(m);
+                        } else if (strcmp(t, "goto") == 0) {
+                            const char *pid = mfd_json_str(m, "page_id", "");
+                            int hold = (int)mfd_json_num(m, "hold_s", 0);
+                            if (pid[0]) {
+                                snprintf(shown_id, sizeof(shown_id), "%s", pid);
+                                shown_id[sizeof(shown_id) - 1] = '\0';
+                                shown_valid = true;
+                                int ri = rotation_index(&rot, pid);
+                                if (ri >= 0) rot.idx = ri;
+                                rot.hold_until_ms = hold > 0 ? mono_ms() + (int64_t)hold * 1000 : 0;
+                                rot.held = hold > 0;
+                                rot.next_ms = mono_ms() + (int64_t)(ri >= 0 ? rot.dwell[ri] : 25) * 1000;
+                                rot.locked = (ri < 0);  /* page outside rotation stays until next goto */
+                                dirty = true;
+                                fprintf(stderr, "mfd-client: goto %s hold=%d\n", pid, hold);
                             }
                             mfd_json_free(m);
                         } else if (strcmp(t, "alerts") == 0) {
@@ -223,14 +359,52 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
+                free(msg_str);
+            }
+
+            now_ms = mono_ms();
+
+            /* Local rotation */
+            if (shown_valid && rot.n > 1 && !rot.locked) {
+                if (rot.held && now_ms >= rot.hold_until_ms) {
+                    rot.held = false;
+                    rot.next_ms = now_ms + (int64_t)rot.dwell[rot.idx] * 1000;
+                }
+                if (!rot.held && now_ms >= rot.next_ms) {
+                    int ni = (rot.idx + 1) % rot.n;
+                    /* skip rotation pages not cached yet */
+                    for (int k = 0; k < rot.n && !cache_find(&cache[0], rot.ids[ni]); k++) ni = (ni + 1) % rot.n;
+                    rot.idx = ni;
+                    if (strcmp(shown_id, rot.ids[ni]) != 0) {
+                        snprintf(shown_id, sizeof(shown_id), "%s", rot.ids[ni]);
+                        shown_id[sizeof(shown_id) - 1] = '\0';
+                        dirty = true;
+                        fprintf(stderr, "mfd-client: rotate -> %s\n", shown_id);
+                    }
+                    rot.next_ms = now_ms + (int64_t)rot.dwell[ni] * 1000;
+                }
+            } else if (shown_valid && rot.n == 1 && !rot.locked && strcmp(shown_id, rot.ids[0]) != 0 &&
+                       cache_find(&cache[0], rot.ids[0])) {
+                snprintf(shown_id, sizeof(shown_id), "%s", rot.ids[0]);
+                dirty = true;
+            }
+
+            page_cache_t *shown = shown_valid ? cache_find(&cache[0], shown_id) : NULL;
+            mfd_json_val_t *cur_page = (shown && shown->msg) ? shown->msg : NULL;
+            if (shown_valid && strcmp(shown_id, video_page_id) != 0) {
+                snprintf(video_page_id, sizeof(video_page_id), "%s", shown_id);
+                mfd_video_slot_t slot;
+                memset(&slot, 0, sizeof(slot));
+                if (cur_page) mfd_render_find_video(&fb, cur_page, &slot);
+                mfd_video_sync(&video, &slot);
+                video.has_frame = false;
             }
 
             bool vid_frame = mfd_video_poll(&video, &fb);
-            time_t now = time(NULL);
-            bool ui_redraw = cur_page && (dirty || (now - last_redraw) >= 15);
+            if (now_ms - last_flash_ms >= 1000) { ctx.flash_on = !ctx.flash_on; last_flash_ms = now_ms; }
+            bool ui_redraw = cur_page && (dirty || (now_ms - last_draw_ms) >= 5000);
 
             if (ui_redraw) {
-                ctx.flash_on = !ctx.flash_on;
                 mfd_render_page(&fb, cur_page, alerts, &ctx);
                 if (video.has_frame) {
                     mfd_video_reblit(&video, &fb);
@@ -243,25 +417,32 @@ int main(int argc, char **argv) {
                     mfd_fb_present(&fb);
                     if (once) { g_stop = 1; break; }
                 }
-                last_redraw = now;
+                last_draw_ms = now_ms;
+                dirty = false;
             } else if (vid_frame && !ppm_out) {
                 mfd_fb_present(&fb);
             }
 
-            if ((now - last_status) >= 30) {
+            time_t now = time(NULL);
+            if (connected && (now - last_status) >= 30) {
                 char st[256];
                 snprintf(st, sizeof(st),
                          "{\"v\":1,\"t\":\"status\",\"uptime_s\":%lld,\"page_id\":\"%s\",\"rev\":%d,\"link_age_s\":0,\"video_fps\":%d}",
-                         (long long)(now - started), cur_page_id, cur_rev, video.last_fps);
+                         (long long)(now - started), shown_id, (shown ? shown->rev : 0), video.last_fps);
                 mfd_ws_send_text(&ws, st, strlen(st));
                 last_status = now;
             }
         }
-        mfd_ws_close(&ws);
+        if (connected) {
+            mfd_ws_close(&ws);
+            ctx.link_down = true;
+            dirty = true;
+            fprintf(stderr, "mfd-client: link lost, keeping cached pages and local rotation\n");
+        }
     }
 
     mfd_video_stop(&video);
-    mfd_json_free(cur_page);
+    for (int i = 0; i < MAX_PAGES; i++) mfd_json_free(cache[i].msg);
     mfd_json_free(alerts);
     mfd_fb_close(&fb);
     return 0;

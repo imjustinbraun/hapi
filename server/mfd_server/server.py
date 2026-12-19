@@ -12,8 +12,8 @@ from aiohttp import WSMsgType, web
 from .calendar_client import CalendarStore
 from .config import ServerConfig
 from .ha_client import HAStore
-from .pages import build_alerts, build_page, get_profile, render_page_ascii
-from .protocol import diff_widgets, msg_alerts, msg_config, msg_page, msg_patch, msg_ping, msg_time
+from .pages import build_alerts, build_page, get_profile, render_page_ascii, rotation_page_ids
+from .protocol import diff_widgets, msg_alerts, msg_config, msg_goto, msg_page, msg_patch, msg_ping, msg_time
 from .trello_client import TrelloStore
 
 log = logging.getLogger("mfd.server")
@@ -91,35 +91,50 @@ class MFDServer:
         self._last_broadcast = time.monotonic()
         await self.broadcast_updates()
 
+    def _session_pages(self, sess: ClientSession) -> list[str]:
+        """Current page plus every page in the client's local rotation (kept fresh in its cache)."""
+        out = [sess.current_page]
+        for pid in rotation_page_ids(get_profile(sess.client_id)):
+            if pid not in out:
+                out.append(pid)
+        for pid in sess.page_cache:
+            if pid not in out:
+                out.append(pid)
+        return out
+
+    async def _send_page_update(self, sess: ClientSession, pid: str) -> None:
+        title, widgets = build_page(
+            pid, self.store, sess.client_id, self.config.tz_name,
+            self.config.cameras, self.cal, self.trello,
+        )
+        old = sess.page_cache.get(pid)
+        background = pid != sess.current_page
+        if old is None:
+            rev = sess.page_revs.get(pid, 0) + 1
+            sess.page_revs[pid] = rev
+            sess.page_cache[pid] = widgets
+            await sess.ws.send_json(msg_page(pid, rev, title, widgets, background=background))
+            return
+        ops = diff_widgets(old, widgets)
+        if ops is None:
+            rev = sess.page_revs.get(pid, 0) + 1
+            sess.page_revs[pid] = rev
+            sess.page_cache[pid] = widgets
+            await sess.ws.send_json(msg_page(pid, rev, title, widgets, background=background))
+        elif ops:
+            rev = sess.page_revs.get(pid, 0) + 1
+            sess.page_revs[pid] = rev
+            sess.page_cache[pid] = widgets
+            await sess.ws.send_json(msg_patch(pid, rev, ops))
+
     async def broadcast_updates(self) -> None:
         alerts = build_alerts(self.store)
         for sess in list(self.clients.values()):
             if sess.ws.closed:
                 continue
             try:
-                pid = sess.current_page
-                title, widgets = build_page(
-                    pid, self.store, sess.client_id, self.config.tz_name,
-                    self.config.cameras, self.cal, self.trello,
-                )
-                old = sess.page_cache.get(pid)
-                if old is None:
-                    rev = sess.page_revs.get(pid, 0) + 1
-                    sess.page_revs[pid] = rev
-                    sess.page_cache[pid] = widgets
-                    await sess.ws.send_json(msg_page(pid, rev, title, widgets))
-                else:
-                    ops = diff_widgets(old, widgets)
-                    if ops is None:
-                        rev = sess.page_revs.get(pid, 0) + 1
-                        sess.page_revs[pid] = rev
-                        sess.page_cache[pid] = widgets
-                        await sess.ws.send_json(msg_page(pid, rev, title, widgets))
-                    elif ops:
-                        rev = sess.page_revs.get(pid, 0) + 1
-                        sess.page_revs[pid] = rev
-                        sess.page_cache[pid] = widgets
-                        await sess.ws.send_json(msg_patch(pid, rev, ops))
+                for pid in self._session_pages(sess):
+                    await self._send_page_update(sess, pid)
                 if alerts != sess.last_alerts:
                     sess.last_alerts = alerts
                     await sess.ws.send_json(msg_alerts(alerts))
@@ -199,7 +214,12 @@ class MFDServer:
         sess.page_revs[pid] = rev
         sess.page_cache[pid] = widgets
         await sess.ws.send_json(msg_page(pid, rev, title, widgets))
-        return web.json_response({"ok": True, "client_id": cid, "page_id": pid, "rev": rev})
+        try:
+            hold_s = max(0, int(request.query.get("hold_s", "0")))
+        except ValueError:
+            hold_s = 0
+        await sess.ws.send_json(msg_goto(pid, hold_s))
+        return web.json_response({"ok": True, "client_id": cid, "page_id": pid, "rev": rev, "hold_s": hold_s})
 
     async def handle_page_json(self, request: web.Request) -> web.Response:
         cid = request.match_info["client_id"]
@@ -263,7 +283,9 @@ class MFDServer:
             return ws
 
         prof = get_profile(client_id)
-        home_page = self.config.default_page or prof.home_page
+        # A rotating client starts on the first page of its rotation; otherwise the configured default.
+        rot_ids = rotation_page_ids(prof)
+        home_page = rot_ids[0] if rot_ids else (self.config.default_page or prof.home_page)
         old_sess = self.clients.get(client_id)
         if old_sess and not old_sess.ws.closed:
             await old_sess.ws.close(code=4000, message=b"superseded")
@@ -295,6 +317,20 @@ class MFDServer:
             sess.page_revs[home_page] = 1
             sess.page_cache[home_page] = widgets
             await ws.send_json(msg_page(home_page, 1, title, widgets))
+            # Pre-load the other rotation pages into the client's cache for local rotation.
+            for pid in rot_ids:
+                if pid == home_page:
+                    continue
+                try:
+                    t2, w2 = build_page(
+                        pid, self.store, client_id, self.config.tz_name,
+                        self.config.cameras, self.cal, self.trello,
+                    )
+                except KeyError:
+                    continue
+                sess.page_revs[pid] = 1
+                sess.page_cache[pid] = w2
+                await ws.send_json(msg_page(pid, 1, t2, w2, background=True))
             alerts = build_alerts(self.store)
             sess.last_alerts = alerts
             await ws.send_json(msg_alerts(alerts))
@@ -320,7 +356,7 @@ class MFDServer:
                             rev = sess.page_revs.get(pid, 0) + 1
                             sess.page_revs[pid] = rev
                             sess.page_cache[pid] = widgets
-                            await ws.send_json(msg_page(pid, rev, title, widgets))
+                            await ws.send_json(msg_page(pid, rev, title, widgets, background=True))
                         except KeyError:
                             pass
                     elif mt == "log":
