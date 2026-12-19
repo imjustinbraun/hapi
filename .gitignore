@@ -1,0 +1,26 @@
+# secrets and local config
+.env
+.env.*
+*.token
+secrets.yaml
+secrets.yml
+config.yaml
+config.local.*
+*.pem
+*.key
+id_ed25519*
+id_rsa*
+
+# captures and dumps
+*.jsonl
+*.pcap
+diagnostics*.json
+
+# build output
+build/
+dist/
+*.o
+*.a
+__pycache__/
+*.pyc
+.venv/
