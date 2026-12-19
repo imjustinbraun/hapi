@@ -2,8 +2,13 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
+from .calendar_client import CalendarStore
+from .config import CameraConfig
 from .ha_client import HAStore
+from .trello_client import TrelloStore
 
 DOOR_ENTITIES: tuple[tuple[str, str], ...] = (
     ("binary_sensor.contact_sensor_b9bc_2", "FRONT"),
@@ -24,35 +29,81 @@ ROOM_SPECS: tuple[tuple[str, str, str | None], ...] = (
     ("SUNROOM", "sensor.wn1820b_indoor_temperature", None),
 )
 
+# 12-room dense overview grid (6 cols x 2 rows): (label, temp_eid, rh_eid, sub_kind, sub_eid)
+DENSE_ROOMS: tuple[tuple[str, str, str, str | None, str | None], ...] = (
+    ("BASEMENT", "sensor.wn1820b_temperature_8", "sensor.wn1820b_humidity_8", None, None),
+    ("DINING", "sensor.wn1820b_temperature_7", "sensor.wn1820b_humidity_7", None, None),
+    ("KITCHEN", "sensor.wn1820b_temperature_2", "sensor.wn1820b_humidity_2", None, None),
+    ("SUNROOM", "sensor.wn1820b_indoor_temperature", "sensor.wn1820b_indoor_humidity", None, None),
+    ("UP BATH", "sensor.wn1820b_temperature_6", "sensor.wn1820b_humidity_6", None, None),
+    ("SE GUEST", "sensor.wn1820b_temperature_1", "sensor.wn1820b_humidity_1", None, None),
+    ("SW GUEST", "sensor.wn1820b_temperature_5", "sensor.wn1820b_humidity_5", None, None),
+    ("ATTIC", "sensor.wn1820b_temperature_3", "sensor.wn1820b_humidity_3", None, None),
+    ("MASTER BED", "sensor.master_bedroom_aqm_temperature_clean", "sensor.master_bedroom_aqm_humidity_clean", "co2", "sensor.master_bedroom_aqm_co2_clean"),
+    ("LIVING RM", "sensor.living_room_temperature", "sensor.living_room_humidity", "pm", "sensor.living_room_aqm_pm25"),
+    ("OFFICE", "sensor.office_aqm_temperature", "sensor.office_aqm_humidity", "pm", "sensor.office_aqm_pm25"),
+    ("GARAGE", "sensor.wn1820b_temperature_4", "sensor.wn1820b_humidity_4", None, None),
+)
+
+# 8-tile electrics grid (4 cols x 2 rows)
+ELECTRICS_TILES: tuple[tuple[str, str], ...] = (
+    ("TOTAL PWR", "sensor.total_power_consumption"),
+    ("BSMT SUB", "sensor.basement_subpanel"),
+    ("GARAGE SUB", "sensor.garage_subpanel"),
+    ("ATTIC SUB", "sensor.attic_subpanel"),
+    ("HVAC TOTAL", "sensor.hvac_power"),
+    ("OFFICE PWR", "sensor.basement_subpanel_b2_power"),
+    ("LAUNDRY", "sensor.main_panel_1_c5_power"),
+    ("EXT LTG", "sensor.outside_lighting_power"),
+)
+
+# Known Protect cameras for status roster on c1
+PROTECT_ROSTER: tuple[tuple[str, str], ...] = (
+    ("driveway", "DRIVEWAY"),
+    ("back_deck", "BACK DECK"),
+    ("west_yard", "WEST YARD"),
+    ("entryway", "ENTRYWAY"),
+    ("front_door", "FRONT DOOR"),
+)
+
 
 @dataclass(frozen=True)
 class ClientProfile:
     profile: str
     home_page: str
     pages: tuple[dict, ...]
-    min_font_px: int = 28
+    min_font_px: int = 16
     max_streams: int = 1
 
 
 PROFILES: dict[str, ClientProfile] = {
     "ale-office": ClientProfile(
         profile="ale-office",
-        home_page="a1",
+        home_page="d1",
         pages=(
-            {"id": "a1", "dwell_s": 60, "enabled": True},
+            {"id": "d1", "dwell_s": 60, "enabled": True},
+            {"id": "c1", "dwell_s": 45, "enabled": True},
+            {"id": "g1", "dwell_s": 30, "enabled": True},
+            {"id": "t1", "dwell_s": 30, "enabled": True},
+            {"id": "a1", "dwell_s": 30, "enabled": True},
+            {"id": "h1", "dwell_s": 30, "enabled": True},
         ),
-        min_font_px=28,
+        min_font_px=16,
         max_streams=1,
     ),
     "tv-right": ClientProfile(
         profile="tv-right",
-        home_page="h1",
+        home_page="d1",
         pages=(
+            {"id": "d1", "dwell_s": 45, "enabled": True},
+            {"id": "c1", "dwell_s": 30, "enabled": True},
+            {"id": "g1", "dwell_s": 30, "enabled": True},
+            {"id": "t1", "dwell_s": 30, "enabled": True},
             {"id": "h1", "dwell_s": 30, "enabled": True},
             {"id": "a1", "dwell_s": 30, "enabled": True},
         ),
-        min_font_px=28,
-        max_streams=4,
+        min_font_px=16,
+        max_streams=1,
     ),
 }
 
@@ -70,14 +121,42 @@ def _ha_chip(store: HAStore, now: int) -> dict:
     return {"name": "HA", "state": state, "age_s": age}
 
 
+def _footer_chips(
+    store: HAStore,
+    now: int,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+) -> list[dict]:
+    chips = [_ha_chip(store, now)]
+    chips.append({"name": f"CAM:{len(cameras)}", "state": "ok" if cameras else "late", "age_s": 0})
+    if cal and cal.configured:
+        chips.append({"name": "CAL", "state": "ok" if cal.last_ok_ts else "late", "age_s": max(0, now - cal.last_ok_ts)})
+    else:
+        chips.append({"name": "CAL:OFF", "state": "late", "age_s": 0})
+    if trello and trello.configured:
+        chips.append({"name": "TRL", "state": "ok" if trello.last_ok_ts else "late", "age_s": max(0, now - trello.last_ok_ts)})
+    else:
+        chips.append({"name": "TRL:OFF", "state": "late", "age_s": 0})
+    return chips
+
+
+def _tz_short(tz_name: str) -> str:
+    try:
+        return datetime.now(ZoneInfo(tz_name)).tzname() or tz_name
+    except Exception:
+        return tz_name
+
+
 def _outdoor_header(store: HAStore) -> dict:
     val = store.get_float("sensor.hvac_outdoor_temperature")
-    src = "NWS"
+    rh = store.get_float("sensor.michigan_city_relative_humidity")
     if val is None:
         val = store.get_float("sensor.michigan_city_temperature")
     if val is None:
-        return {"label": "OUT", "value": "--", "src": src, "stale": True}
-    return {"label": "OUT", "value": f"{round(val)}F", "src": src, "stale": False}
+        return {"label": "OUT", "value": "--", "src": "NWS", "stale": True}
+    txt = f"{round(val)}°F" if rh is None else f"{round(val)}°F {round(rh)}%"
+    return {"label": "OUT", "value": txt, "src": "NWS", "stale": False}
 
 
 def _alarm_annunciator(store: HAStore, wid: str, rect: list[int], now: int) -> dict:
@@ -110,65 +189,35 @@ def _alarm_annunciator(store: HAStore, wid: str, rect: list[int], now: int) -> d
         }
     return {
         "id": wid, "type": "annunciator", "rect": rect,
-        "text": "ALARM", "text2": "DISARMED", "state": "off", "color": "cyan",
+        "text": "ALARM", "text2": "DISARMED", "state": "off", "color": "gray",
         "flash": False, "ts": (store.last_event_ts or now), "stale_after_s": 900, "stale": False,
     }
 
 
 def _doors_annunciator(store: HAStore, wid: str, rect: list[int], now: int) -> dict:
-    open_names: list[str] = []
-    known = 0
-    newest_ts = 0
+    open_doors = []
+    any_known = False
     for eid, label in DOOR_ENTITIES:
         st = store.get(eid)
-        if not st or st.state in ("unknown", "unavailable"):
-            continue
-        known += 1
-        newest_ts = max(newest_ts, st.last_updated_ts)
-        if st.state == "on":
-            open_names.append(label)
-    if known == 0:
+        if st and st.state not in ("unknown", "unavailable"):
+            any_known = True
+            if st.state == "on":
+                open_doors.append(label)
+    if not any_known:
         return {
             "id": wid, "type": "annunciator", "rect": rect,
-            "text": "DOORS", "text2": "--", "state": "off", "color": "gray",
+            "text": "DOORS", "text2": "UNKNOWN", "state": "off", "color": "amber",
             "flash": False, "ts": now, "stale_after_s": 900, "stale": True,
         }
-    if open_names:
-        sub = open_names[0] if len(open_names) == 1 else f"{len(open_names)} OPEN"
+    if open_doors:
         return {
             "id": wid, "type": "annunciator", "rect": rect,
-            "text": "DOORS", "text2": sub, "state": "on", "color": "amber",
+            "text": "DOOR OPEN", "text2": " ".join(open_doors[:2]), "state": "on", "color": "amber",
             "flash": False, "ts": (store.last_event_ts or now), "stale_after_s": 900, "stale": False,
         }
     return {
         "id": wid, "type": "annunciator", "rect": rect,
-        "text": "DOORS", "text2": "CLOSED", "state": "on", "color": "green",
-        "flash": False, "ts": (store.last_event_ts or now), "stale_after_s": 900, "stale": False,
-    }
-
-
-def _binary_annunciator(
-    store: HAStore,
-    eid: str,
-    wid: str,
-    rect: list[int],
-    label: str,
-    on_color: str,
-    now: int,
-) -> dict:
-    st = store.get(eid)
-    if not st or st.state in ("unknown", "unavailable"):
-        return {
-            "id": wid, "type": "annunciator", "rect": rect,
-            "text": label, "text2": "--", "state": "off", "color": "gray",
-            "flash": False, "ts": now, "stale_after_s": 900, "stale": True,
-        }
-    is_on = st.state == "on"
-    return {
-        "id": wid, "type": "annunciator", "rect": rect,
-        "text": label, "text2": "ON" if is_on else "OFF",
-        "state": "on" if is_on else "off",
-        "color": on_color if is_on else "dim",
+        "text": "DOORS", "text2": "ALL CLOSED", "state": "on", "color": "green",
         "flash": False, "ts": (store.last_event_ts or now), "stale_after_s": 900, "stale": False,
     }
 
@@ -177,55 +226,648 @@ def _temp_color(temp: float | None, target: float | None) -> str:
     if temp is None:
         return "gray"
     if target is None:
+        if temp >= 80.0:
+            return "amber"
+        if temp <= 45.0:
+            return "cyan"
         return "white"
-    delta = temp - target
-    if delta <= -3.0 or delta >= 4.0:
+    diff = temp - target
+    if diff <= -4.0 or diff >= 6.0:
         return "red"
-    if delta <= -1.5 or delta >= 2.5:
+    if abs(diff) >= 2.0:
         return "amber"
     return "green"
 
 
-def build_page_a1(store: HAStore, client_id: str, tz_name: str, page_i: int = 1, page_n: int = 1) -> tuple[str, list[dict]]:
+def _room_temp_color(name: str, temp: float | None) -> str:
+    if temp is None:
+        return "gray"
+    if name == "GARAGE":
+        return "cyan" if temp < 40.0 else "white"
+    if name == "BASEMENT":
+        return "amber" if temp >= 82.0 else "green"
+    if temp < 62.0:
+        return "cyan"
+    if temp > 75.0:
+        return "amber"
+    return "white"
+
+
+def _cond_short(cond: str) -> tuple[str, str]:
+    c = (cond or "").lower()
+    mapping = {
+        "sunny": ("SUNNY", "amber"),
+        "clear-night": ("CLEAR", "cyan"),
+        "partlycloudy": ("PTLY CLD", "cyan"),
+        "cloudy": ("CLOUDY", "gray"),
+        "rainy": ("RAIN", "cyan"),
+        "pouring": ("HEAVY RN", "amber"),
+        "snowy": ("SNOW", "white"),
+        "snowy-rainy": ("MIX", "amber"),
+        "lightning-rainy": ("STORM", "red"),
+        "windy": ("WINDY", "amber"),
+        "fog": ("FOG", "gray"),
+    }
+    return mapping.get(c, (c[:8].upper() or "--", "white"))
+
+
+def _snapshot_note(src, now: int, tz_name: str) -> str:
+    gen = getattr(src, "snapshot_generated_ts", 0) or 0
+    if not getattr(src, "uses_snapshot", False) or not gen:
+        return ""
+    t = datetime.fromtimestamp(gen, tz=ZoneInfo(tz_name)).strftime("%a %H:%M").upper()
+    age_h = max(0, now - gen) / 3600.0
+    age = f"{int(age_h * 60)} MIN AGO" if age_h < 1 else f"{age_h:.1f} H AGO"
+    return f"SNAPSHOT {t} · {age}"
+
+
+def _ascii_display(text: str) -> str:
+    """Map punctuation the bitmap font lacks to ASCII so it does not render as '?'."""
+    table = {
+        "\u2013": "-", "\u2012": "-", "\u2015": "-", "\u2010": "-", "\u2011": "-",
+        "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2022": "*",
+        "\u00a0": " ",
+    }
+    return "".join(table.get(ch, ch) for ch in text)
+
+
+def _fit(text: str, n: int) -> str:
+    text = _ascii_display(text)
+    return text if len(text) <= n else text[: max(1, n - 1)].rstrip() + "…"
+
+
+def build_page_d1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 1,
+    page_n: int = 1,
+) -> tuple[str, list[dict]]:
+    """Build D1: Dense EFIS House Systems overview (48x27 grid, 1920x1080)."""
+    now = int(time.time())
+    stale_ha = not store.connected
+    widgets: list[dict] = []
+
+    # 1. Header
+    widgets.append({
+        "id": "hdr",
+        "type": "header",
+        "rect": [0, 0, 48, 2],
+        "title": "GAIA GARDENS · HOUSE SYSTEMS",
+        "outdoor": _outdoor_header(store),
+        "page": {"i": page_i, "n": page_n},
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+
+    # 2. Top band: 12 Room Temp / RH / Sparkline tiles (6 cols x 2 rows, y=2..12)
+    for idx, (label, t_eid, rh_eid, sub_kind, sub_eid) in enumerate(DENSE_ROOMS):
+        col = idx % 6
+        row = idx // 6
+        x = col * 8
+        y = 2 + row * 5
+        t = store.get_float(t_eid)
+        rh = store.get_float(rh_eid)
+        sub_txt = ""
+        sub_col = "gray"
+        if sub_kind and sub_eid:
+            sv = store.get_float(sub_eid)
+            if sv is not None:
+                if sub_kind == "co2":
+                    sub_txt = f"CO2 {round(sv)}"
+                    sub_col = "red" if sv >= 1200 else ("amber" if sv >= 900 else "green")
+                elif sub_kind == "pm":
+                    sub_txt = f"PM {round(sv)}ug"
+                    sub_col = "red" if sv >= 35 else ("amber" if sv >= 15 else "green")
+
+        pts = store.spark_compact(t_eid, buckets=32)
+        widgets.append({
+            "id": f"rm_{idx}",
+            "type": "tile",
+            "rect": [x, y, 8, 5],
+            "label": label,
+            "sub": sub_txt,
+            "sub_color": sub_col,
+            "val": f"{t:.1f}" if t is not None else "--",
+            "unit": "°F",
+            "color": _room_temp_color(label, t),
+            "val2": f"{round(rh)}%" if rh is not None else "",
+            "color2": "amber" if (rh is not None and (rh < 30 or rh > 65)) else "cyan",
+            "points": pts,
+            "spark_color": "amber",
+            "border": "dim",
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": stale_ha or (t is None),
+        })
+
+    # 3. Bottom-left: 8 Electrics / Power tiles (4 cols x 2 rows, x=0..24, y=12..20)
+    for idx, (label, p_eid) in enumerate(ELECTRICS_TILES):
+        col = idx % 4
+        row = idx // 4
+        x = col * 6
+        y = 12 + row * 4
+        w = store.get_float(p_eid)
+        if w is None:
+            v_str, u_str, col_c = "--", "W", "gray"
+        elif w >= 1000.0:
+            v_str, u_str = f"{w:,.0f}", "W"
+            col_c = "amber" if w >= 3000.0 else "green"
+        else:
+            v_str, u_str = f"{w:.0f}", "W"
+            col_c = "green" if w > 5.0 else "gray"
+
+        pts = store.spark_compact(p_eid, buckets=28)
+        widgets.append({
+            "id": f"pwr_{idx}",
+            "type": "tile",
+            "rect": [x, y, 6, 4],
+            "label": label,
+            "val": v_str,
+            "unit": u_str,
+            "color": col_c,
+            "points": pts,
+            "spark_color": "green",
+            "border": "dim",
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": stale_ha or (w is None),
+        })
+
+    # 4. Bottom-left status strip (x=0..24, y=20..25): Furnace, Humidity Advice, Kitchen Door, AQM summary
+    furnace_on = (store.get("binary_sensor.hvac_furnace_heating") or type("X", (), {"state": "off"})()).state == "on"
+    blower_on = (store.get("binary_sensor.hvac_blower_running") or type("X", (), {"state": "off"})()).state == "on"
+    if furnace_on:
+        f_txt, f_col, f_st = "HEATING", "amber", "on"
+    elif blower_on:
+        f_txt, f_col, f_st = "BLOWER", "cyan", "on"
+    else:
+        f_txt, f_col, f_st = "NORMAL", "green", "on"
+
+    widgets.append({
+        "id": "st_furnace",
+        "type": "annunciator",
+        "rect": [0, 20, 6, 5],
+        "text": "FURNACE",
+        "text2": f_txt,
+        "state": f_st,
+        "color": f_col,
+        "flash": False,
+        "ts": store.last_event_ts or now,
+        "stale_after_s": 900,
+        "stale": stale_ha,
+    })
+
+    hum_st = store.get("sensor.hvac_humidity_advice")
+    raw_hum = (hum_st.state.upper() if hum_st and hum_st.state not in ("unknown", "unavailable") else "UNKNOWN")
+    hum_txt = "ADD HUMID" if "ADD" in raw_hum else ("DEHUMID" if "DEHUM" in raw_hum else raw_hum[:9])
+    hum_col = "amber" if "ADD" in hum_txt or "DEHUM" in hum_txt else ("green" if hum_txt != "UNKNOWN" else "gray")
+    widgets.append({
+        "id": "st_hum",
+        "type": "annunciator",
+        "rect": [6, 20, 6, 5],
+        "text": "HUMIDITY",
+        "text2": hum_txt,
+        "state": "on" if hum_col != "gray" else "off",
+        "color": hum_col,
+        "flash": False,
+        "ts": store.last_event_ts or now,
+        "stale_after_s": 900,
+        "stale": stale_ha,
+    })
+
+    k_lock = store.get("lock.kitchen")
+    kl_state = k_lock.state.lower() if k_lock else "unknown"
+    widgets.append({
+        "id": "st_lock",
+        "type": "annunciator",
+        "rect": [12, 20, 6, 5],
+        "text": "KITCHEN",
+        "text2": "LOCKED" if kl_state == "locked" else ("UNLOCKED" if kl_state == "unlocked" else "UNKNOWN"),
+        "state": "on" if kl_state in ("locked", "unlocked") else "off",
+        "color": "green" if kl_state == "locked" else ("red" if kl_state == "unlocked" else "amber"),
+        "flash": kl_state == "unlocked",
+        "ts": store.last_event_ts or now,
+        "stale_after_s": 900,
+        "stale": stale_ha,
+    })
+
+    co2 = store.get_float("sensor.master_bedroom_aqm_co2_clean")
+    pm_m = store.get_float("sensor.core_600s_series_pm2_5")
+    pm_o = store.get_float("sensor.office_aqm_pm25")
+    widgets.append({
+        "id": "st_aqm",
+        "type": "tile",
+        "rect": [18, 20, 6, 5],
+        "label": "MSTR CO2",
+        "sub": f"PM {round(pm_m) if pm_m is not None else '-'}/{round(pm_o) if pm_o is not None else '-'}ug",
+        "sub_color": "green" if ((pm_m or 0) < 15 and (pm_o or 0) < 15) else "amber",
+        "val": f"{round(co2)}" if co2 is not None else "--",
+        "unit": "ppm",
+        "color": "green" if (co2 is not None and co2 < 900) else ("amber" if co2 is not None else "gray"),
+        "border": "dim",
+        "ts": store.last_event_ts or now,
+        "stale_after_s": 900,
+        "stale": stale_ha or (co2 is None),
+    })
+
+    # 5. Bottom-right top: Gas Furnace Use 7-day bar chart (x=24..48, y=12..19)
+    from datetime import timedelta
+    tz_f = ZoneInfo(tz_name)
+    today_dt = datetime.fromtimestamp(now, tz=tz_f).date()
+    f_map = dict(store.furnace_daily)
+    today_h = store.get_float("sensor.hvac_furnace_heating_today")
+    if today_h is not None:
+        f_map[today_dt.isoformat()] = max(f_map.get(today_dt.isoformat(), 0.0), today_h)
+    bars = []
+    for offset in range(6, -1, -1):
+        d = today_dt - timedelta(days=offset)
+        ds = d.isoformat()
+        hrs = f_map.get(ds, 0.0)
+        bars.append({
+            "label": d.strftime("%m/%d"),
+            "v": round(hrs, 2),
+            "c": "amber" if hrs >= 4.0 else "cyan",
+        })
+    today_h = store.get_float("sensor.hvac_furnace_heating_today")
+    title_f = f"GAS FURNACE USE (7D · TODAY {today_h:.1f}H)" if today_h is not None else "GAS FURNACE USE (7D HRS)"
+    widgets.append({
+        "id": "furnace_chart",
+        "type": "barchart",
+        "rect": [24, 12, 24, 7],
+        "title": title_f,
+        "unit": "h",
+        "bars": bars,
+        "ts": store.last_history_ts or now,
+        "stale_after_s": 1800,
+        "stale": False,
+    })
+
+    # 6. Bottom-right bottom: 6-day Weather Forecast (x=24..48, y=19..25)
+    fc_days = []
+    tz = ZoneInfo(tz_name)
+    for d in store.weather_forecast[:6]:
+        dt_raw = str(d.get("datetime", ""))
+        try:
+            dt = datetime.fromisoformat(dt_raw.replace("Z", "+00:00")).astimezone(tz)
+            day_lbl = dt.strftime("%a").upper()
+        except ValueError:
+            day_lbl = dt_raw[:3].upper()
+        cond_txt, cond_col = _cond_short(str(d.get("condition", "")))
+        hi = d.get("temperature")
+        lo = d.get("templow")
+        fc_days.append({
+            "day": day_lbl,
+            "cond": cond_txt,
+            "hi": f"{round(float(hi))}°" if hi is not None else "--",
+            "lo": f"LO {round(float(lo))}°" if lo is not None else "",
+            "c": cond_col,
+        })
+    widgets.append({
+        "id": "wx_fc",
+        "type": "forecast",
+        "rect": [24, 19, 24, 6],
+        "title": "6-DAY WEATHER FORECAST",
+        "days": fc_days,
+        "ts": store.last_history_ts or now,
+        "stale_after_s": 3600,
+        "stale": False,
+    })
+
+    # 7. Footer
+    widgets.append({
+        "id": "ftr",
+        "type": "footer",
+        "rect": [0, 25, 48, 2],
+        "chips": _footer_chips(store, now, cameras, cal, trello),
+        "right": f"mfd v0.2 d1 · {_tz_short(tz_name)}",
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+
+    return "HOUSE SYSTEMS", widgets
+
+
+def build_page_c1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 2,
+    page_n: int = 4,
+) -> tuple[str, list[dict]]:
+    """Build C1: Direct UniFi Protect Cameras page (48x27 grid, 1920x1080)."""
+    now = int(time.time())
+    cam_map = {c.cam_id.lower(): c for c in cameras}
+    primary = cameras[0] if cameras else None
+
+    widgets: list[dict] = [
+        {
+            "id": "hdr",
+            "type": "header",
+            "rect": [0, 0, 48, 2],
+            "title": "GAIA GARDENS · CAMERAS",
+            "outdoor": _outdoor_header(store),
+            "page": {"i": page_i, "n": page_n},
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        },
+    ]
+
+    # Main 1280x720 (32x18 grid cells) native video tile
+    if primary:
+        widgets.append({
+            "id": "cam_primary",
+            "type": "video",
+            "rect": [1, 3, 32, 18],
+            "title": primary.title,
+            "stream_id": primary.cam_id,
+            "url": primary.rtsp_url,
+            "src_w": primary.src_w,
+            "src_h": primary.src_h,
+            "status": "live",
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        })
+    else:
+        widgets.append({
+            "id": "cam_primary",
+            "type": "video",
+            "rect": [1, 3, 32, 18],
+            "title": "PRIMARY CAMERA",
+            "status": "unavailable",
+            "message": "SET MFD_CAMERAS IN SERVER ENV",
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        })
+
+    # Right sidebar: Camera roster table
+    rows = []
+    for cid, cname in PROTECT_ROSTER:
+        if cid in cam_map:
+            rows.append({"cells": {"cam": {"t": cname, "c": "white"}, "st": {"t": "LIVE 720P", "c": "green"}}})
+        else:
+            rows.append({"cells": {"cam": {"t": cname, "c": "gray"}, "st": {"t": "NO ALIAS", "c": "amber"}}})
+    widgets.append({
+        "id": "cam_roster",
+        "type": "table",
+        "rect": [34, 3, 13, 11],
+        "title": "PROTECT FEEDS",
+        "columns": [
+            {"key": "cam", "title": "CAMERA", "chars": 11, "align": "left"},
+            {"key": "st", "title": "STATUS", "chars": 9, "align": "right"},
+        ],
+        "rows": rows,
+        "row_h": 42,
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+
+    # Security annunciators on right sidebar
+    widgets.append(_alarm_annunciator(store, "cam_alarm", [34, 14, 13, 3], now))
+    widgets.append(_doors_annunciator(store, "cam_doors", [34, 17, 13, 4], now))
+
+    # Bottom info bar
+    widgets.append({
+        "id": "cam_note",
+        "type": "label",
+        "rect": [1, 22, 46, 2],
+        "text": "DIRECT PROTECT RTSP · 1280x720 H264 V4L2M2M · NO HA MIDDLEMAN",
+        "size": "compact",
+        "color": "cyan",
+        "align": "left",
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+
+    widgets.append({
+        "id": "ftr",
+        "type": "footer",
+        "rect": [0, 25, 48, 2],
+        "chips": _footer_chips(store, now, cameras, cal, trello),
+        "right": f"mfd v0.2 c1 · {_tz_short(tz_name)}",
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+
+    return "CAMERAS", widgets
+
+
+def build_page_g1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 3,
+    page_n: int = 4,
+) -> tuple[str, list[dict]]:
+    """Build G1: Google Calendar Agenda page (read-only)."""
+    now = int(time.time())
+    tz = ZoneInfo(tz_name)
+    widgets: list[dict] = [
+        {
+            "id": "hdr",
+            "type": "header",
+            "rect": [0, 0, 48, 2],
+            "title": "GAIA GARDENS · CALENDAR",
+            "outdoor": _outdoor_header(store),
+            "page": {"i": page_i, "n": page_n},
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        },
+    ]
+
+    if not cal or not cal.configured:
+        widgets.append({
+            "id": "cal_unavail",
+            "type": "annunciator",
+            "rect": [8, 6, 32, 5],
+            "text": "CALENDAR UNAVAILABLE",
+            "text2": "NO CALENDAR SOURCE CONFIGURED",
+            "state": "on",
+            "color": "amber",
+            "flash": False,
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        })
+    else:
+        today = datetime.fromtimestamp(now, tz=tz).date()
+        horizon = today + timedelta(days=7)
+        rows = []
+        upcoming = [ev for ev in cal.events
+                    if datetime.fromtimestamp(ev.end_ts - 1, tz=tz).date() >= today
+                    and datetime.fromtimestamp(ev.start_ts, tz=tz).date() <= horizon]
+        max_rows = 18
+        for ev in upcoming[:max_rows]:
+            dt = datetime.fromtimestamp(ev.start_ts, tz=tz)
+            day_s = "TODAY" if dt.date() == today else dt.strftime("%a %m/%d").upper()
+            if ev.all_day:
+                time_s = "ALL DAY"
+            else:
+                edt = datetime.fromtimestamp(ev.end_ts, tz=tz)
+                time_s = dt.strftime("%H:%M") + "-" + edt.strftime("%H:%M")
+            rows.append({
+                "cells": {
+                    "day": {"t": day_s, "c": "green" if dt.date() == today else "cyan"},
+                    "time": {"t": time_s, "c": "amber" if not ev.all_day else "green"},
+                    "title": {"t": _fit(ev.summary, 36), "c": "white"},
+                    "cal": {"t": (ev.calendar or ev.location)[:10].upper(), "c": "gray"},
+                }
+            })
+        note = _snapshot_note(cal, now, tz_name)
+        extra = f" · +{len(upcoming) - max_rows} MORE" if len(upcoming) > max_rows else ""
+        widgets.append({
+            "id": "cal_tbl",
+            "type": "table",
+            "rect": [1, 3, 46, 21],
+            "title": f"NEXT 7 DAYS · {len(upcoming)} EVENTS{extra}" + (f" · {note}" if note else ""),
+            "columns": [
+                {"key": "day", "title": "DATE", "chars": 10, "align": "left"},
+                {"key": "time", "title": "TIME", "chars": 12, "align": "left"},
+                {"key": "title", "title": "EVENT", "chars": 40, "align": "left"},
+                {"key": "cal", "title": "CAL", "chars": 10, "align": "left"},
+            ],
+            "rows": rows,
+            "row_h": 36,
+            "ts": now,
+            "stale_after_s": 86400 * 3,
+            "stale": bool(cal.last_error),
+        })
+
+    widgets.append({
+        "id": "ftr",
+        "type": "footer",
+        "rect": [0, 25, 48, 2],
+        "chips": _footer_chips(store, now, cameras, cal, trello),
+        "right": f"mfd v0.2 g1 · {_tz_short(tz_name)}",
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+    return "CALENDAR", widgets
+
+
+def build_page_t1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 4,
+    page_n: int = 4,
+) -> tuple[str, list[dict]]:
+    """Build T1: Trello Tasks page (read-only)."""
+    now = int(time.time())
+    widgets: list[dict] = [
+        {
+            "id": "hdr",
+            "type": "header",
+            "rect": [0, 0, 48, 2],
+            "title": "GAIA GARDENS · TRELLO TASKS",
+            "outdoor": _outdoor_header(store),
+            "page": {"i": page_i, "n": page_n},
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        },
+    ]
+
+    if not trello or not trello.configured:
+        widgets.append({
+            "id": "trl_unavail",
+            "type": "annunciator",
+            "rect": [8, 6, 32, 5],
+            "text": "TRELLO UNAVAILABLE",
+            "text2": "NO TRELLO SOURCE CONFIGURED",
+            "state": "on",
+            "color": "amber",
+            "flash": False,
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        })
+    else:
+        rows = []
+        for c in trello.cards[:18]:
+            ln = c.list_name.upper()
+            lc = {"TODAY": "green", "DOING": "amber", "THIS WEEK": "cyan"}.get(ln, "cyan")
+            rows.append({
+                "cells": {
+                    "list": {"t": ln[:12], "c": lc},
+                    "card": {"t": _fit(c.name, 42), "c": "white"},
+                    "label": {"t": ", ".join(c.labels)[:10].upper(), "c": "magenta"},
+                    "due": {"t": c.due or "--", "c": "amber" if c.due else "gray"},
+                }
+            })
+        btitle = trello.board_name.upper() if trello.board_name else "TRELLO BOARD"
+        note = _snapshot_note(trello, now, tz_name)
+        widgets.append({
+            "id": "trl_tbl",
+            "type": "table",
+            "rect": [1, 3, 46, 21],
+            "title": f"{btitle} · {len(trello.cards)} OPEN" + (f" · {note}" if note else ""),
+            "columns": [
+                {"key": "list", "title": "LIST", "chars": 12, "align": "left"},
+                {"key": "card", "title": "TASK", "chars": 44, "align": "left"},
+                {"key": "label", "title": "LABEL", "chars": 10, "align": "left"},
+                {"key": "due", "title": "DUE", "chars": 6, "align": "right"},
+            ],
+            "rows": rows,
+            "row_h": 36,
+            "ts": now,
+            "stale_after_s": 86400 * 3,
+            "stale": bool(trello.last_error),
+        })
+
+    widgets.append({
+        "id": "ftr",
+        "type": "footer",
+        "rect": [0, 25, 48, 2],
+        "chips": _footer_chips(store, now, cameras, cal, trello),
+        "right": f"mfd v0.2 t1 · {_tz_short(tz_name)}",
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+    return "TRELLO TASKS", widgets
+
+
+def build_page_a1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 1,
+    page_n: int = 1,
+) -> tuple[str, list[dict]]:
     """Build A1: Ale's Office Comfort page (48x27 grid, 1920x1080)."""
     now = int(time.time())
-    ecowitt_stale = (store.get("binary_sensor.ecowitt_data_stale") is not None
-                     and store.get("binary_sensor.ecowitt_data_stale").state == "on")
-
-    temp_st = store.get("sensor.wn1820b_temperature_3")
-    temp = store.get_float("sensor.wn1820b_temperature_3")
-    tgt_st = store.get("sensor.hvac_target_ale_s_office")
-    tgt = store.get_float("sensor.hvac_target_ale_s_office")
-    rh_st = store.get("sensor.wn1820b_humidity_3")
-    rh = store.get_float("sensor.wn1820b_humidity_3")
-
-    house_avg = store.get_float("sensor.hvac_house_temperature")
-    if house_avg is None:
-        house_avg = store.get_float("sensor.avg_home_temp")
-    nest_st = store.get("climate.living_room")
-    nest_sp = None
-    if nest_st and isinstance(nest_st.attributes.get("temperature"), (int, float)):
-        nest_sp = float(nest_st.attributes["temperature"])
-
-    max_rh = store.get_float("sensor.hvac_house_max_rh") or 50.0
-
-    temp_stale = ecowitt_stale or temp is None
-    temp_color = "gray" if temp_stale else _temp_color(temp, tgt)
-    if temp is not None and tgt is not None:
-        delta = temp - tgt
-        sub_txt = f"DELTA {delta:+.1f}F"
-        sub_color = "green" if abs(delta) < 1.5 else ("amber" if abs(delta) < 3.0 else "red")
-    else:
-        sub_txt = "NO TARGET"
-        sub_color = "gray"
-
-    rh_color = "white"
-    if rh is None:
-        rh_color = "gray"
-    elif rh < 25 or rh > 60:
-        rh_color = "amber"
-    elif 30 <= rh <= 50:
-        rh_color = "green"
+    attic_t = store.get_float("sensor.wn1820b_temperature_3")
+    attic_rh = store.get_float("sensor.wn1820b_humidity_3")
+    target = store.get_float("sensor.hvac_target_ale_s_office")
+    house_avg = store.get_float("sensor.hvac_house_temperature") or store.get_float("sensor.avg_home_temp")
+    bsmt = store.get_float("sensor.wn1820b_temperature_8")
+    stale_ha = not store.connected
 
     widgets: list[dict] = [
         {
@@ -233,204 +875,115 @@ def build_page_a1(store: HAStore, client_id: str, tz_name: str, page_i: int = 1,
             "type": "header",
             "rect": [0, 0, 48, 2],
             "title": "ALE'S OFFICE",
-            "clock": {"fmt": "EEE dd MMM HH:mm", "tz": tz_name},
-            "right": _outdoor_header(store),
+            "outdoor": _outdoor_header(store),
             "page": {"i": page_i, "n": page_n},
             "ts": now,
             "stale_after_s": 600,
             "stale": False,
         },
-        _alarm_annunciator(store, "a1.ann.alarm", [0, 2, 11, 3], now),
-        _doors_annunciator(store, "a1.ann.doors", [12, 2, 11, 3], now),
-        _binary_annunciator(store, "binary_sensor.hvac_furnace_heating", "a1.ann.furnace", [24, 2, 11, 3], "FURNACE", "green", now),
-        _binary_annunciator(store, "binary_sensor.hvac_blower_running", "a1.ann.blower", [36, 2, 12, 3], "BLOWER", "green", now),
         {
-            "id": "a1.office.temp",
+            "id": "temp_hero",
             "type": "value",
-            "rect": [0, 6, 24, 8],
-            "title": "ATTIC / ALE'S OFFICE",
-            "frame": True,
-            "label": "ROOM TEMP",
-            "value": f"{temp:.1f}" if temp is not None else "--",
+            "rect": [1, 3, 21, 10],
+            "label": "ATTIC TEMP",
+            "val": f"{attic_t:.1f}" if attic_t is not None else "--",
             "unit": "°F",
-            "size": "hero",
-            "color": temp_color,
-            "sub": sub_txt,
-            "sub_color": sub_color,
+            "size": "giant",
+            "color": _temp_color(attic_t, target),
             "trend": store.trend_30m("sensor.wn1820b_temperature_3"),
-            "ts": (store.last_event_ts or now),
+            "sub": f"TARGET {target:.1f}°F" if target is not None else "NO TARGET",
+            "ts": store.last_event_ts or now,
             "stale_after_s": 900,
-            "stale": temp_stale,
+            "stale": stale_ha or attic_t is None,
         },
         {
-            "id": "a1.office.target",
-            "type": "value",
-            "rect": [25, 6, 11, 4],
-            "title": "TARGET",
-            "frame": True,
-            "label": None,
-            "value": f"{tgt:.1f}" if tgt is not None else "--",
-            "unit": "°F",
-            "size": "value",
-            "color": "magenta" if tgt is not None else "gray",
-            "sub": None,
-            "trend": None,
-            "ts": (store.last_event_ts or now),
-            "stale_after_s": 900,
-            "stale": tgt is None,
-        },
-        {
-            "id": "a1.office.rh",
-            "type": "value",
-            "rect": [37, 6, 11, 4],
-            "title": "HUMIDITY",
-            "frame": True,
-            "label": None,
-            "value": f"{round(rh)}" if rh is not None else "--",
-            "unit": "%",
-            "size": "value",
-            "color": rh_color,
-            "sub": None,
-            "trend": None,
-            "ts": (store.last_event_ts or now),
-            "stale_after_s": 900,
-            "stale": ecowitt_stale or rh is None,
-        },
-        {
-            "id": "a1.house.avg",
-            "type": "value",
-            "rect": [25, 10, 11, 4],
-            "title": "HOUSE AVG",
-            "frame": True,
-            "label": None,
-            "value": f"{house_avg:.1f}" if house_avg is not None else "--",
-            "unit": "°F",
-            "size": "value",
-            "color": "white" if house_avg is not None else "gray",
-            "sub": None,
-            "trend": None,
-            "ts": now,
-            "stale_after_s": 900,
-            "stale": house_avg is None,
-        },
-        {
-            "id": "a1.nest.setpoint",
-            "type": "value",
-            "rect": [37, 10, 11, 4],
-            "title": "NEST SET",
-            "frame": True,
-            "label": None,
-            "value": f"{nest_sp:.0f}" if nest_sp is not None else "--",
-            "unit": "°F",
-            "size": "value",
-            "color": "magenta" if nest_sp is not None else "gray",
-            "sub": None,
-            "trend": None,
-            "ts": (store.last_event_ts or now),
-            "stale_after_s": 900,
-            "stale": nest_sp is None,
-        },
-        {
-            "id": "a1.rh.bar",
+            "id": "rh_bar",
             "type": "bar",
-            "rect": [0, 15, 48, 2],
-            "title": None,
-            "frame": False,
-            "orient": "h",
-            "min": 0.0,
-            "max": 80.0,
-            "value": rh if rh is not None else 0.0,
-            "text": "ATTIC RH",
-            "value_text": f"{round(rh)}%" if rh is not None else "--",
-            "fill": rh_color,
-            "bands": [
-                {"from": 0, "to": 20, "color": "red"},
-                {"from": 20, "to": 30, "color": "amber"},
-                {"from": 30, "to": 50, "color": "green"},
-                {"from": 50, "to": 60, "color": "amber"},
-                {"from": 60, "to": 80, "color": "red"},
-            ],
-            "ticks": [{"at": 30, "label": "30"}, {"at": 50, "label": "50"}],
-            "bug": {"at": max_rh, "color": "magenta"},
-            "ts": (store.last_event_ts or now),
+            "rect": [23, 3, 24, 5],
+            "label": "HUMIDITY",
+            "val": attic_rh,
+            "min": 0,
+            "max": 100,
+            "unit": "%",
+            "target": 45,
+            "color": "cyan",
+            "ts": store.last_event_ts or now,
             "stale_after_s": 900,
-            "stale": ecowitt_stale or rh is None,
+            "stale": stale_ha or attic_rh is None,
         },
+        {
+            "id": "house_avg",
+            "type": "value",
+            "rect": [23, 8, 12, 5],
+            "label": "HOUSE AVG",
+            "val": f"{house_avg:.1f}" if house_avg is not None else "--",
+            "unit": "°F",
+            "size": "value",
+            "color": "white",
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": stale_ha or house_avg is None,
+        },
+        {
+            "id": "bsmt_val",
+            "type": "value",
+            "rect": [35, 8, 12, 5],
+            "label": "BASEMENT",
+            "val": f"{bsmt:.1f}" if bsmt is not None else "--",
+            "unit": "°F",
+            "size": "value",
+            "color": "amber" if (bsmt is not None and bsmt >= 82.0) else "green",
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": stale_ha or bsmt is None,
+        },
+        _alarm_annunciator(store, "a1_alarm", [1, 14, 15, 4], now),
+        _doors_annunciator(store, "a1_doors", [17, 14, 15, 4], now),
     ]
 
-    # 24h Sparkline for Attic Temp
     ser = store.history.get("sensor.wn1820b_temperature_3")
-    if ser and any(v is not None for v in ser.values):
-        vals = [v for v in ser.values if v is not None]
-        lo = min(vals)
-        hi = max(vals)
-        if tgt is not None:
-            lo = min(lo, tgt - 0.5)
-            hi = max(hi, tgt + 0.5)
-        span = hi - lo
-        if span < 6.0:
-            mid = (hi + lo) / 2.0
-            lo = round(mid - 3.0, 1)
-            hi = round(mid + 3.0, 1)
-        else:
-            lo = round(lo - 0.5, 1)
-            hi = round(hi + 0.5, 1)
-        series_obj = {"t0": ser.t0, "step_s": ser.step_s, "v": ser.values}
-        spark_stale = temp_stale
-    else:
-        lo = (tgt - 4.0) if tgt is not None else 64.0
-        hi = (tgt + 4.0) if tgt is not None else 76.0
-        series_obj = {"t0": now - 86400, "step_s": 300, "v": [None] * 288}
-        spark_stale = True
-
-    ref_lines = []
-    if tgt is not None:
-        ref_lines.append({"y": round(tgt, 1), "color": "magenta", "dash": True, "label": f"TGT {tgt:.1f}"})
-
+    pts = ser.values if ser else []
     widgets.append({
-        "id": "a1.temp.spark",
+        "id": "attic_spark",
         "type": "sparkline",
-        "rect": [0, 18, 48, 7],
-        "title": "ALE'S OFFICE TEMP — 24H",
-        "frame": True,
-        "style": "line",
-        "series": series_obj,
-        "y": {"min": lo, "max": hi, "auto": True, "min_span": 6.0},
-        "lines": ref_lines,
-        "color": "white",
-        "show_minmax": True,
-        "axis": {"ticks_every_s": 21600, "labels": ["-24h", "-18h", "-12h", "-6h", "now"]},
-        "last": {"text": f"{temp:.1f}F" if temp is not None else "--", "color": temp_color},
+        "rect": [1, 18, 46, 7],
+        "title": "ATTIC 24H TEMPERATURE",
+        "points": pts,
+        "unit": "°F",
+        "color": "cyan",
+        "target": target,
         "ts": store.last_history_ts or now,
         "stale_after_s": 1800,
-        "stale": spark_stale,
+        "stale": not pts,
     })
 
     widgets.append({
         "id": "ftr",
         "type": "footer",
         "rect": [0, 25, 48, 2],
-        "chips": [_ha_chip(store, now)],
-        "right": f"mfd v0.1 {client_id}",
+        "chips": _footer_chips(store, now, cameras, cal, trello),
+        "right": f"mfd v0.2 a1 · {_tz_short(tz_name)}",
         "ts": now,
         "stale_after_s": 600,
         "stale": False,
     })
-
     return "ALE'S OFFICE", widgets
 
 
-def build_page_h1(store: HAStore, client_id: str, tz_name: str, page_i: int = 1, page_n: int = 1) -> tuple[str, list[dict]]:
-    """Build H1: House Status glance page (48x27 grid, 1920x1080)."""
+def build_page_h1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 1,
+    page_n: int = 1,
+) -> tuple[str, list[dict]]:
+    """Build H1: House Status table page (48x27 grid, 1920x1080)."""
     now = int(time.time())
     ctrl = store.get("sensor.hvac_controller")
     ctrl_attrs = ctrl.attributes if ctrl else {}
-    mode = str(ctrl_attrs.get("mode", "LIVE")).upper()
-    reason = str(ctrl_attrs.get("furnace_reason") or ctrl_attrs.get("summary") or "")
-    bsmt = store.get_float("sensor.wn1820b_temperature_8")
-    house_avg = store.get_float("sensor.hvac_house_temperature") or store.get_float("sensor.avg_home_temp")
-
-    # Build rooms table sorted by worst deficit first
     rows = []
     for name, temp_eid, tgt_eid in ROOM_SPECS:
         t = store.get_float(temp_eid)
@@ -445,115 +998,126 @@ def build_page_h1(store: HAStore, client_id: str, tz_name: str, page_i: int = 1,
                 "tgt": {"t": f"{tgt:.1f}F" if tgt is not None else "--", "c": "magenta" if tgt is not None else "gray"},
                 "delta": {"t": f"{delta:+.1f}" if delta is not None else "--", "c": c},
             },
-            "mark": "priority" if ctrl_attrs.get("priority_room", "").upper() == name else None,
         }))
-    rows.sort(key=lambda item: item[0])
+    rows.sort(key=lambda x: x[0])
 
     widgets: list[dict] = [
         {
-            "id": "hdr", "type": "header", "rect": [0, 0, 48, 2],
+            "id": "hdr",
+            "type": "header",
+            "rect": [0, 0, 48, 2],
             "title": "HOUSE STATUS",
-            "clock": {"fmt": "EEE dd MMM HH:mm", "tz": tz_name},
-            "right": _outdoor_header(store),
+            "outdoor": _outdoor_header(store),
             "page": {"i": page_i, "n": page_n},
-            "ts": now, "stale_after_s": 600, "stale": False,
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
         },
-        _binary_annunciator(store, "binary_sensor.hvac_furnace_heating", "h1.ann.furnace", [0, 2, 7, 3], "FURNACE", "green", now),
-        _binary_annunciator(store, "binary_sensor.hvac_blower_running", "h1.ann.blower", [8, 2, 7, 3], "BLOWER", "green", now),
-        _binary_annunciator(store, "switch.office_hvac_fan", "h1.ann.booster", [16, 2, 7, 3], "BOOSTER", "green", now),
-        _binary_annunciator(store, "binary_sensor.fireplace_living_room_burning", "h1.ann.fp", [24, 2, 7, 3], "FIREPLACE", "green", now),
         {
-            "id": "h1.ann.mode", "type": "annunciator", "rect": [32, 2, 7, 3],
-            "text": "HVAC", "text2": mode, "state": "on",
-            "color": "green" if mode == "LIVE" else "magenta",
-            "flash": False, "ts": now, "stale_after_s": 900, "stale": ctrl is None,
-        },
-        _alarm_annunciator(store, "h1.ann.alarm", [40, 2, 8, 3], now),
-        {
-            "id": "h1.rooms", "type": "table", "rect": [0, 6, 33, 14],
-            "title": "ROOMS", "frame": True, "row_h": 48, "font": "body",
+            "id": "rooms_tbl",
+            "type": "table",
+            "rect": [1, 3, 30, 21],
+            "title": "ROOMS (WORST DEFICIT FIRST)",
             "columns": [
                 {"key": "room", "title": "ROOM", "chars": 16, "align": "left"},
-                {"key": "now", "title": "NOW", "chars": 7, "align": "right"},
-                {"key": "tgt", "title": "TARGET", "chars": 7, "align": "right"},
+                {"key": "now", "title": "NOW", "chars": 6, "align": "right"},
+                {"key": "tgt", "title": "TGT", "chars": 6, "align": "right"},
                 {"key": "delta", "title": "DELTA", "chars": 6, "align": "right"},
             ],
-            "rows": [r for _, r in rows[:9]],
-            "ts": now, "stale_after_s": 900, "stale": False,
+            "rows": [r for _, r in rows],
+            "row_h": 46,
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": not store.connected,
+        },
+        _alarm_annunciator(store, "h1_alarm", [32, 3, 15, 4], now),
+        _doors_annunciator(store, "h1_doors", [32, 8, 15, 4], now),
+        {
+            "id": "h1_mode",
+            "type": "value",
+            "rect": [32, 13, 15, 5],
+            "label": "HVAC MODE",
+            "val": str(ctrl_attrs.get("mode", "LIVE")).upper()[:10],
+            "unit": "",
+            "size": "value",
+            "color": "cyan",
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": not store.connected,
         },
         {
-            "id": "h1.stove.temp", "type": "value", "rect": [34, 6, 14, 6],
-            "title": "STOVE / BASEMENT", "frame": True,
-            "label": "BASEMENT", "value": f"{bsmt:.1f}" if bsmt is not None else "--",
-            "unit": "°F", "size": "value",
-            "color": "green" if (bsmt is not None and bsmt >= 82.0) else "white",
-            "sub": f"BSMT-AVG {bsmt - house_avg:+.1f}F" if (bsmt is not None and house_avg is not None) else None,
-            "sub_color": "cyan", "trend": store.trend_30m("sensor.wn1820b_temperature_8"),
-            "ts": now, "stale_after_s": 900, "stale": bsmt is None,
-        },
-        {
-            "id": "h1.house.avg", "type": "value", "rect": [34, 13, 14, 5],
-            "title": "HOUSE AVG", "frame": True,
-            "label": None, "value": f"{house_avg:.1f}" if house_avg is not None else "--",
-            "unit": "°F", "size": "value", "color": "white",
-            "sub": None, "trend": None, "ts": now, "stale_after_s": 900, "stale": house_avg is None,
-        },
-        {
-            "id": "h1.reason", "type": "label", "rect": [0, 21, 48, 2],
-            "text": ("WHY  " + reason)[:96] if reason else "WHY  --",
-            "size": "label", "color": "cyan", "align": "left", "max_chars": 96,
-            "ts": now, "stale_after_s": 900, "stale": not bool(reason),
-        },
-        {
-            "id": "ftr", "type": "footer", "rect": [0, 25, 48, 2],
-            "chips": [_ha_chip(store, now)],
-            "right": f"mfd v0.1 {client_id}",
-            "ts": now, "stale_after_s": 600, "stale": False,
+            "id": "ftr",
+            "type": "footer",
+            "rect": [0, 25, 48, 2],
+            "chips": _footer_chips(store, now, cameras, cal, trello),
+            "right": f"mfd v0.2 h1 · {_tz_short(tz_name)}",
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
         },
     ]
     return "HOUSE STATUS", widgets
 
 
-def build_page(page_id: str, store: HAStore, client_id: str, tz_name: str, page_i: int = 1, page_n: int = 1) -> tuple[str, list[dict]]:
+def build_page(
+    page_id: str,
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+) -> tuple[str, list[dict]]:
+    prof = get_profile(client_id)
+    page_ids = [p["id"] for p in prof.pages]
+    pi = (page_ids.index(page_id) + 1) if page_id in page_ids else 1
+    pn = max(1, len(page_ids))
+    if page_id == "d1":
+        return build_page_d1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "c1":
+        return build_page_c1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "g1":
+        return build_page_g1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "t1":
+        return build_page_t1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "a1":
-        return build_page_a1(store, client_id, tz_name, page_i, page_n)
+        return build_page_a1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "h1":
-        return build_page_h1(store, client_id, tz_name, page_i, page_n)
-    raise KeyError(f"unknown page_id: {page_id}")
+        return build_page_h1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    raise KeyError(f"Unknown page_id: {page_id}")
 
 
-def render_ascii_preview(page_id: str, title: str, widgets: list[dict]) -> str:
-    """Compact ASCII preview for GET /render/<page>.txt debugging."""
-    lines = [f"=== {page_id.upper()}: {title} ==="]
+def build_alerts(store: HAStore) -> list[dict]:
+    now = int(time.time())
+    alerts: list[dict] = []
+    alarm = store.get("alarm_control_panel.gaia_gardens_alarm")
+    if alarm and alarm.state.lower() == "triggered":
+        alerts.append({
+            "id": "alarm_triggered",
+            "severity": "warning",
+            "title": "SECURITY ALARM TRIGGERED",
+            "detail": "CHECK HOME ASSISTANT / PROTECT",
+            "flash": True,
+            "ts": now,
+        })
+    return alerts
+
+
+def render_page_ascii(title: str, widgets: list[dict]) -> str:
+    lines = [f"=== {title} ({len(widgets)} widgets) ==="]
     for w in widgets:
         wt = w.get("type")
         wid = w.get("id")
-        stale = " [STALE]" if w.get("stale") else ""
-        if wt == "header":
-            r = w.get("right") or {}
-            lines.append(f"[HDR] {w.get('title')}  |  {r.get('label','')} {r.get('value','')} ({r.get('src','')})")
-        elif wt == "annunciator":
-            lines.append(f"[ANN] {w.get('text'):10s} : {w.get('text2') or w.get('state'):12s} ({w.get('color')}){stale}")
+        if wt == "tile":
+            lines.append(f"  [{wid}] {w.get('label')}: {w.get('val')}{w.get('unit','')} {w.get('val2','')} {w.get('sub','')}")
         elif wt == "value":
-            lbl = w.get("title") or w.get("label") or wid
-            sub = f" | {w.get('sub')}" if w.get("sub") else ""
-            tr = f" ({w.get('trend')})" if w.get("trend") else ""
-            lines.append(f"[VAL] {lbl:20s} : {w.get('value')}{w.get('unit') or ''}{tr}{sub} ({w.get('color')}){stale}")
-        elif wt == "bar":
-            lines.append(f"[BAR] {w.get('text'):12s} : {w.get('value_text')} [{w.get('min')}..{w.get('max')}]{stale}")
-        elif wt == "sparkline":
-            v = (w.get("series") or {}).get("v") or []
-            non_null = sum(1 for x in v if x is not None)
-            y = w.get("y") or {}
-            lines.append(f"[SPK] {w.get('title') or wid} : {non_null}/{len(v)} pts, y=[{y.get('min')}..{y.get('max')}], last={(w.get('last') or {}).get('text')}{stale}")
-        elif wt == "table":
-            lines.append(f"[TBL] {w.get('title') or wid} ({len(w.get('rows') or [])} rows){stale}")
-            for row in w.get("rows") or []:
-                c = row.get("cells") or {}
-                lines.append(f"      {c.get('room',{}).get('t',''):16s} {c.get('now',{}).get('t',''):>7s} {c.get('tgt',{}).get('t',''):>7s} {c.get('delta',{}).get('t',''):>6s}")
-        elif wt == "label":
-            lines.append(f"[LBL] {w.get('text')}{stale}")
-        elif wt == "footer":
-            chips = ", ".join(f"{c['name']}:{c['state']}({c['age_s']}s)" for c in (w.get("chips") or []))
-            lines.append(f"[FTR] {chips} | {w.get('right')}")
+            lines.append(f"  [{wid}] {w.get('label')}: {w.get('val')}{w.get('unit','')}")
+        elif wt == "annunciator":
+            lines.append(f"  [{wid}] [{w.get('color')}] {w.get('text')} / {w.get('text2')}")
+        elif wt == "video":
+            lines.append(f"  [{wid}] VIDEO {w.get('title')} ({w.get('status')})")
+        elif wt == "barchart":
+            lines.append(f"  [{wid}] BARCHART {w.get('title')} ({len(w.get('bars',[]))} bars)")
+        elif wt == "forecast":
+            lines.append(f"  [{wid}] FORECAST {w.get('title')} ({len(w.get('days',[]))} days)")
     return "\n".join(lines) + "\n"

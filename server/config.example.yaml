@@ -1,5 +1,5 @@
 # Example environment configuration for mfd-server.
-# Never commit real tokens, passwords, or camera RTSP aliases.
+# Never commit real tokens, passwords, private ICS URLs, or camera RTSP aliases.
 # Copy to /etc/mfd-server/env (chmod 600) or export in your environment.
 
 MFD_BIND_HOST=0.0.0.0
@@ -10,3 +10,15 @@ MFD_HA_TOKEN=REPLACE_WITH_HA_LONG_LIVED_TOKEN
 MFD_CLIENT_TOKENS=ale-office:REPLACE_WITH_CLIENT_TOKEN,tv-right:REPLACE_WITH_CLIENT_TOKEN
 MFD_TZ=America/Chicago
 MFD_HISTORY_REFRESH_S=300
+MFD_DEFAULT_PAGE=d1
+
+# Optional: Direct UniFi Protect RTSP medium streams (720p). Semicolon-separated id|title|url
+# MFD_CAMERAS=driveway|DRIVEWAY 720P|rtsp://192.0.2.1:7447/REPLACE_WITH_MEDIUM_ALIAS
+
+# Optional: Read-only Google Calendar private ICS feed URL(s), comma-separated
+# MFD_CALENDAR_ICS_URLS=https://calendar.google.com/calendar/ical/REPLACE/basic.ics
+
+# Optional: Read-only Trello board credentials
+# MFD_TRELLO_KEY=REPLACE_WITH_TRELLO_API_KEY
+# MFD_TRELLO_TOKEN=REPLACE_WITH_TRELLO_TOKEN
+# MFD_TRELLO_BOARD_ID=REPLACE_WITH_TRELLO_BOARD_ID

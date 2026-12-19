@@ -28,34 +28,69 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     "sensor.hvac_house_max_rh",
     "sensor.hvac_outdoor_temperature",
     "sensor.michigan_city_temperature",
+    "sensor.michigan_city_relative_humidity",
     "climate.living_room",
     "binary_sensor.hvac_furnace_heating",
     "binary_sensor.hvac_blower_running",
+    "sensor.hvac_furnace_heating_today",
+    "sensor.hvac_humidity_advice",
     "switch.office_hvac_fan",
     "binary_sensor.fireplace_living_room_burning",
     "input_boolean.hvac_auto_enabled",
     "input_boolean.hvac_vacation",
     "input_boolean.hvac_manual_override",
     "binary_sensor.ecowitt_data_stale",
-    # Room temps & targets (H1)
+    "weather.forecast_home",
+    # Room temps & humidity (12 rooms)
     "sensor.wn1820b_temperature_8",
+    "sensor.wn1820b_humidity_8",
     "sensor.wn1820b_temperature_7",
+    "sensor.wn1820b_humidity_7",
     "sensor.wn1820b_temperature_2",
-    "sensor.wn1820b_temperature_1",
-    "sensor.wn1820b_temperature_5",
-    "sensor.wn1820b_temperature_6",
+    "sensor.wn1820b_humidity_2",
     "sensor.wn1820b_indoor_temperature",
+    "sensor.wn1820b_indoor_humidity",
+    "sensor.wn1820b_temperature_6",
+    "sensor.wn1820b_humidity_6",
+    "sensor.wn1820b_temperature_1",
+    "sensor.wn1820b_humidity_1",
+    "sensor.wn1820b_temperature_5",
+    "sensor.wn1820b_humidity_5",
+    "sensor.wn1820b_temperature_4",
+    "sensor.wn1820b_humidity_4",
+    "sensor.master_bedroom_aqm_temperature_clean",
+    "sensor.master_bedroom_aqm_humidity_clean",
+    "sensor.master_bedroom_aqm_co2_clean",
+    "sensor.core_600s_series_pm2_5",
+    "sensor.living_room_temperature",
+    "sensor.living_room_humidity",
+    "sensor.living_room_aqm_pm25",
     "sensor.office_aqm_temperature",
+    "sensor.office_aqm_humidity",
+    "sensor.office_aqm_pm25",
     "sensor.hvac_living_room_temperature",
     "sensor.hvac_master_control_temperature",
+    # HVAC targets
     "sensor.hvac_target_master",
     "sensor.hvac_target_kitchen",
     "sensor.hvac_target_living_room",
     "sensor.hvac_target_dining",
     "sensor.hvac_target_sw_guest",
     "sensor.hvac_target_justin_s_office",
-    # Security
+    # Electrics / Power
+    "sensor.total_power_consumption",
+    "sensor.basement_subpanel",
+    "sensor.garage_subpanel",
+    "sensor.attic_subpanel",
+    "sensor.hvac_power",
+    "sensor.kitchen_power",
+    "sensor.living_room_power",
+    "sensor.basement_subpanel_b2_power",
+    "sensor.main_panel_1_c5_power",
+    "sensor.outside_lighting_power",
+    # Security & locks
     "alarm_control_panel.gaia_gardens_alarm",
+    "lock.kitchen",
     "binary_sensor.contact_sensor_b9bc_2",
     "binary_sensor.contact_sensor_be8c_2",
     "binary_sensor.contact_sensor_2663_2",
@@ -63,8 +98,28 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
 })
 
 HISTORY_ENTITIES: tuple[str, ...] = (
-    "sensor.wn1820b_temperature_3",
+    # Room temperatures
     "sensor.wn1820b_temperature_8",
+    "sensor.wn1820b_temperature_7",
+    "sensor.wn1820b_temperature_2",
+    "sensor.wn1820b_indoor_temperature",
+    "sensor.wn1820b_temperature_6",
+    "sensor.wn1820b_temperature_1",
+    "sensor.wn1820b_temperature_5",
+    "sensor.wn1820b_temperature_3",
+    "sensor.master_bedroom_aqm_temperature_clean",
+    "sensor.living_room_temperature",
+    "sensor.office_aqm_temperature",
+    "sensor.wn1820b_temperature_4",
+    # Electrics
+    "sensor.total_power_consumption",
+    "sensor.basement_subpanel",
+    "sensor.garage_subpanel",
+    "sensor.attic_subpanel",
+    "sensor.hvac_power",
+    "sensor.basement_subpanel_b2_power",
+    "sensor.main_panel_1_c5_power",
+    "sensor.outside_lighting_power",
 )
 
 
@@ -110,7 +165,6 @@ def _bucket_history(points: list[tuple[int, float]], now_ts: int, step_s: int = 
             values.append(round(sums[i] / cnts[i], 1))
         else:
             values.append(None)
-    # Forward-fill short gaps up to 2 buckets (10 min) where sensor didn't change
     last_val: float | None = None
     last_idx = -999
     for i in range(count):
@@ -123,7 +177,7 @@ def _bucket_history(points: list[tuple[int, float]], now_ts: int, step_s: int = 
 
 
 class HAStore:
-    """Read-only Home Assistant state & 24h history store."""
+    """Read-only Home Assistant state, 24h history, 7d furnace & weather forecast store."""
 
     def __init__(
         self,
@@ -136,9 +190,12 @@ class HAStore:
         self.ha_token = ha_token
         self.history_refresh_s = history_refresh_s
         self.on_change = on_change
+        self.tz_name = "America/Chicago"
 
         self.states: dict[str, EntityState] = {}
         self.history: dict[str, Series24h] = {}
+        self.furnace_daily: list[tuple[str, float]] = []
+        self.weather_forecast: list[dict] = []
         self.connected: bool = False
         self.last_event_ts: int = 0
         self.last_history_ts: int = 0
@@ -158,12 +215,29 @@ class HAStore:
         except ValueError:
             return None
 
+    def spark_compact(self, entity_id: str, buckets: int = 36) -> list[float | None]:
+        """Downsample 24h series to compact array for dense EFIS tiles."""
+        ser = self.history.get(entity_id)
+        if not ser or not ser.values:
+            return []
+        vals = ser.values
+        n = len(vals)
+        if n <= buckets:
+            return list(vals)
+        out: list[float | None] = []
+        step = n / float(buckets)
+        for i in range(buckets):
+            lo = int(i * step)
+            hi = max(lo + 1, int((i + 1) * step))
+            chunk = [v for v in vals[lo:hi] if v is not None]
+            out.append(round(sum(chunk) / len(chunk), 1) if chunk else None)
+        return out
+
     def trend_30m(self, entity_id: str) -> str | None:
         ser = self.history.get(entity_id)
         cur = self.get_float(entity_id)
         if ser is None or cur is None or len(ser.values) < 7:
             return None
-        # 6 buckets * 5 min = 30 min ago
         prev = None
         for idx in range(len(ser.values) - 7, max(-1, len(ser.values) - 13), -1):
             if ser.values[idx] is not None:
@@ -202,7 +276,6 @@ class HAStore:
         self.connected = True
         self.last_event_ts = now
         self.last_history_ts = now
-        # Synthesize a gentle 24h series around current attic temp if present
         attic = self.get_float("sensor.wn1820b_temperature_3")
         if attic is not None:
             t1 = (now // 300) * 300
@@ -251,9 +324,7 @@ class HAStore:
                         backoff = 1.0
                         log.info("Connected to Home Assistant websocket (read-only)")
 
-                        # 1. Fetch initial states
                         await ws.send_json({"id": 1, "type": "get_states"})
-                        # 2. Subscribe to state_changed events
                         await ws.send_json({"id": 2, "type": "subscribe_events", "event_type": "state_changed"})
 
                         async for raw in ws:
@@ -304,8 +375,63 @@ class HAStore:
             last_updated_ts=_parse_iso_ts(s.get("last_updated")),
         )
 
+    async def _fetch_furnace_daily(self, tz_name: str) -> list[tuple[str, float]]:
+        """Daily furnace heating hours for the last 7 local days via recorder/statistics_during_period."""
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(tz_name)
+        now_local = datetime.now(tz)
+        start_local = (now_local - timedelta(days=8)).replace(hour=0, minute=0, second=0, microsecond=0)
+        timeout = aiohttp.ClientTimeout(total=30)
+        rows: list[dict] = []
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.ws_connect(self._ws_url(), heartbeat=30) as ws:
+                msg = await ws.receive_json()
+                if msg.get("type") != "auth_required":
+                    raise RuntimeError("unexpected HA greeting")
+                await ws.send_json({"type": "auth", "access_token": self.ha_token})
+                auth = await ws.receive_json()
+                if auth.get("type") != "auth_ok":
+                    raise RuntimeError("HA authentication failed")
+                await ws.send_json({
+                    "id": 7,
+                    "type": "recorder/statistics_during_period",
+                    "start_time": start_local.astimezone(timezone.utc).isoformat(),
+                    "statistic_ids": ["sensor.hvac_furnace_heating_today"],
+                    "period": "hour",
+                    "types": ["max"],
+                })
+                while True:
+                    resp = await ws.receive_json()
+                    if resp.get("id") == 7 and resp.get("type") == "result":
+                        if not resp.get("success"):
+                            raise RuntimeError(f"statistics query failed: {resp.get('error')}")
+                        rows = (resp.get("result") or {}).get("sensor.hvac_furnace_heating_today") or []
+                        break
+        by_hour: dict[tuple[str, int], float] = {}
+        for r in rows:
+            st = r.get("start")
+            mx = r.get("max")
+            if st is None or mx is None:
+                continue
+            dt = datetime.fromtimestamp(float(st) / 1000.0, tz=tz)
+            by_hour[(dt.date().isoformat(), dt.hour)] = float(mx)
+        today = now_local.date()
+        out: list[tuple[str, float]] = []
+        for offset in range(6, -1, -1):
+            d = today - timedelta(days=offset)
+            ds = d.isoformat()
+            if offset == 0:
+                cur = self.get_float("sensor.hvac_furnace_heating_today")
+                val = cur if cur is not None else 0.0
+            elif (ds, 23) in by_hour:
+                val = by_hour[(ds, 23)]
+            else:
+                vals = [v for (day, _h), v in by_hour.items() if day == ds]
+                val = max(vals) if vals else 0.0
+            out.append((ds, round(val, 2)))
+        return out
+
     async def _history_loop(self) -> None:
-        # Short initial delay so WS connects first
         await asyncio.sleep(1.0)
         while not self._stop.is_set():
             try:
@@ -325,35 +451,62 @@ class HAStore:
         if not self.ha_token:
             return
         now = datetime.now(timezone.utc)
-        start = now - timedelta(hours=24)
-        start_iso = quote(start.strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
-        eids = ",".join(HISTORY_ENTITIES)
-        url = f"{self.ha_url}/api/history/period/{start_iso}?filter_entity_id={eids}&minimal_response&no_attributes"
-        headers = {"Authorization": f"Bearer {self.ha_token}"}
-        timeout = aiohttp.ClientTimeout(total=20)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers=headers) as resp:
-                if resp.status != 200:
-                    raise RuntimeError(f"HA history HTTP {resp.status}")
-                payload = await resp.json()
         now_ts = int(now.timestamp())
-        for series_raw in payload:
-            if not series_raw:
-                continue
-            eid = series_raw[0].get("entity_id")
-            if not eid:
-                continue
-            pts: list[tuple[int, float]] = []
-            for item in series_raw:
-                st = item.get("state")
-                if st in (None, "unknown", "unavailable", ""):
-                    continue
-                try:
-                    val = float(st)
-                except ValueError:
-                    continue
-                ts = _parse_iso_ts(item.get("last_changed") or item.get("last_updated"))
-                pts.append((ts, val))
-            self.history[eid] = _bucket_history(pts, now_ts)
+        headers = {"Authorization": f"Bearer {self.ha_token}"}
+        timeout = aiohttp.ClientTimeout(total=25)
+
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            # 1. 24h sensor sparkline history
+            start24 = quote((now - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
+            eids = ",".join(HISTORY_ENTITIES)
+            url24 = f"{self.ha_url}/api/history/period/{start24}?filter_entity_id={eids}&minimal_response&no_attributes"
+            async with session.get(url24, headers=headers) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    for series_raw in payload:
+                        if not series_raw:
+                            continue
+                        eid = series_raw[0].get("entity_id")
+                        if not eid:
+                            continue
+                        pts: list[tuple[int, float]] = []
+                        for item in series_raw:
+                            st = item.get("state")
+                            if st in (None, "unknown", "unavailable", ""):
+                                continue
+                            try:
+                                val = float(st)
+                            except ValueError:
+                                continue
+                            ts = _parse_iso_ts(item.get("last_changed") or item.get("last_updated"))
+                            pts.append((ts, val))
+                        self.history[eid] = _bucket_history(pts, now_ts)
+
+            # 2. 7-day Gas Furnace daily hours from recorder long-term statistics.
+            # The counter resets at local midnight, but the daily "max" bucket can include the
+            # previous day's final value recorded in the 00:00 hour. The 23:00 local hour's max
+            # is the day's final total, so use hourly statistics and take each day's 23:00 max.
+            # Today uses the live sensor value.
+            try:
+                self.furnace_daily = await self._fetch_furnace_daily(self.tz_name)
+            except Exception as exc:
+                log.warning("Furnace statistics error: %s", exc)
+
+            # 3. 6-day Weather Forecast (read-only service return_response)
+            try:
+                fc_headers = {**headers, "Content-Type": "application/json"}
+                async with session.post(
+                    f"{self.ha_url}/api/services/weather/get_forecasts?return_response",
+                    headers=fc_headers,
+                    json={"entity_id": "weather.forecast_home", "type": "daily"},
+                ) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        fc = (data.get("service_response") or {}).get("weather.forecast_home", {}).get("forecast") or []
+                        self.weather_forecast = fc[:6]
+            except Exception as exc:
+                log.warning("Weather forecast fetch error: %s", exc)
+
         self.last_history_ts = now_ts
-        log.info("Refreshed 24h history for %d entities", len(self.history))
+        log.info("Refreshed 24h history (%d series), furnace (%d days), forecast (%d days)",
+                 len(self.history), len(self.furnace_daily), len(self.weather_forecast))
