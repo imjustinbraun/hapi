@@ -1047,6 +1047,254 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* trello: pixel-positioned Trello pages.                               */
+/*   mode "list"  - task list with color-coded ASSIGNED chips (t1)      */
+/*   mode "board" - swim-lane board (t2)                               */
+/* Coordinates are absolute 1920x1080 pixels, matching the mockups.     */
+/* ------------------------------------------------------------------ */
+
+static void tr_chip(mfd_fb_t *fb, const mfd_font_face_t *f, int x, int y, int h,
+                    const char *label, mfd_color_t col) {
+    int w = mfd_font_measure(f, label) + 16;
+    mfd_color_t fill = cg_dark(cg_dark(col)); /* approx color / 6 */
+    mfd_fb_fill_rect(fb, x, y, w, h, fill);
+    mfd_fb_stroke_rect(fb, x, y, w, h, 2, col);
+    mfd_font_draw(fb, f, x + 8, y + (h - f->cell_h) / 2, label, col);
+}
+
+static int tr_chip_w(const mfd_font_face_t *f, const char *label) {
+    return mfd_font_measure(f, label) + 16;
+}
+
+/* Draw assigned chips left to right; returns end x. */
+static int tr_chips(mfd_fb_t *fb, const mfd_font_face_t *f, int x, int y, int h, int max_x,
+                    const mfd_json_val_t *who) {
+    if (!who || who->type != JSON_ARRAY) return x;
+    for (size_t k = 0; k < who->u.arr.len; k++) {
+        const mfd_json_val_t *c = who->u.arr.items[k];
+        const char *lab = mfd_json_str(c, "label", "");
+        if (!lab[0]) continue;
+        int w = tr_chip_w(f, lab);
+        if (x + w > max_x) break;
+        tr_chip(fb, f, x, y, h, lab, cg_color(c, "color", MFD_COL_WHITE));
+        x += w + 6;
+    }
+    return x;
+}
+
+/* Word-wrap text into up to max_lines lines of max_w px. Returns line count. */
+static int tr_wrap(const mfd_font_face_t *f, const char *text, int max_w, int max_lines,
+                   char lines[][200]) {
+    int nl = 0;
+    char cur[200] = "";
+    const char *p = text ? text : "";
+    bool overflow = false;
+    while (*p) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != ' ') q++;
+        char word[160];
+        size_t wl = (size_t)(q - p) < sizeof(word) - 1 ? (size_t)(q - p) : sizeof(word) - 1;
+        memcpy(word, p, wl); word[wl] = '\0';
+        char trial[200];
+        if (cur[0]) snprintf(trial, sizeof(trial), "%s %s", cur, word);
+        else snprintf(trial, sizeof(trial), "%s", word);
+        if (mfd_font_measure(f, trial) <= max_w) {
+            snprintf(cur, sizeof(cur), "%s", trial);
+        } else {
+            if (cur[0]) {
+                if (nl < max_lines) snprintf(lines[nl++], 200, "%s", cur);
+                else overflow = true;
+            }
+            snprintf(cur, sizeof(cur), "%s", word);
+        }
+        p = q;
+    }
+    if (cur[0]) {
+        if (nl < max_lines) snprintf(lines[nl++], 200, "%s", cur);
+        else overflow = true;
+    }
+    if (overflow && nl == max_lines && nl > 0) {
+        char t[200];
+        cg_fit(f, lines[nl - 1], max_w - mfd_font_measure(f, "\xE2\x80\xA6"), t, sizeof(t));
+        size_t tl = strlen(t);
+        if (tl > 3 && strcmp(t + tl - 3, "\xE2\x80\xA6") == 0) t[tl - 3] = '\0';
+        strncat(t, "\xE2\x80\xA6", sizeof(t) - strlen(t) - 1);
+        memcpy(lines[nl - 1], t, 199); lines[nl - 1][199] = '\0';
+    }
+    for (int i = 0; i < nl; i++) {
+        char t[200];
+        cg_fit(f, lines[i], max_w, t, sizeof(t));
+        memcpy(lines[i], t, 199); lines[i][199] = '\0';
+    }
+    return nl;
+}
+
+static void tr_header(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    const int W = fb->width;
+    const mfd_color_t CYAN = mfd_rgb565(0, 220, 230);
+    const mfd_color_t WHITE = mfd_rgb565(230, 230, 230);
+    const mfd_font_face_t *f28 = mfd_font_nearest(28);
+    mfd_fb_fill_rect(fb, 0, 62, W, 2, CYAN);
+    mfd_font_draw(fb, f28, 24, 13, mfd_json_str(w, "title", "TRELLO"), CYAN);
+    time_t local_sec = (time_t)((int64_t)time(NULL) + ctx->time_offset_s + ctx->utc_offset_s);
+    struct tm tmv;
+    gmtime_r(&local_sec, &tmv);
+    static const char *DAYS[7] = {"SUN","MON","TUE","WED","THU","FRI","SAT"};
+    static const char *MONS[12] = {"JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"};
+    char clk[64];
+    snprintf(clk, sizeof(clk), "%s %02d %s  %02d:%02d",
+             DAYS[tmv.tm_wday % 7], tmv.tm_mday, MONS[tmv.tm_mon % 12], tmv.tm_hour, tmv.tm_min);
+    cg_center(fb, f28, 0, W, 15, clk, CYAN);
+    const char *pl = mfd_json_str(w, "page_label", "");
+    mfd_font_draw(fb, f28, W - 24 - mfd_font_measure(f28, pl), 13, pl, WHITE);
+}
+
+static void tr_footer(mfd_fb_t *fb, const mfd_json_val_t *w) {
+    const int W = fb->width, H = fb->height;
+    const mfd_color_t DIMC = mfd_rgb565(0, 90, 100);
+    const mfd_color_t FOOT = mfd_rgb565(0, 160, 120);
+    const mfd_font_face_t *f16 = mfd_font_nearest(16);
+    mfd_fb_fill_rect(fb, 0, H - 40, W, 1, DIMC);
+    mfd_font_draw(fb, f16, 24, H - 31, mfd_json_str(w, "footer", ""), FOOT);
+    const char *fr = mfd_json_str(w, "footer_right", "");
+    if (fr[0]) mfd_font_draw(fb, f16, W - 24 - mfd_font_measure(f16, fr), H - 31, fr, FOOT);
+}
+
+static void draw_trello_list(mfd_fb_t *fb, const mfd_json_val_t *w) {
+    const int W = fb->width, H = fb->height;
+    const mfd_color_t DIMC = mfd_rgb565(0, 90, 100);
+    const mfd_color_t WHITE = mfd_rgb565(230, 230, 230);
+    const mfd_font_face_t *f16 = mfd_font_nearest(16);
+    const mfd_font_face_t *f20 = mfd_font_nearest(20);
+    const int left = 48, right = W - 48, top = 92, bottom = H - 64;
+    mfd_fb_stroke_rect(fb, left, top, right - left, bottom - top, 2, DIMC);
+    mfd_font_draw(fb, f16, left + 18, top + 14, mfd_json_str(w, "subtitle", ""), mfd_rgb565(0, 220, 230));
+
+    const int c_list = left + 18, c_task = left + 220, c_who = left + 1180, c_due_r = right - 60;
+    int y = top + 58;
+    mfd_font_draw(fb, f16, c_list, y, "LIST", DIMC);
+    mfd_font_draw(fb, f16, c_task, y, "TASK", DIMC);
+    mfd_font_draw(fb, f16, c_who, y, "ASSIGNED", DIMC);
+    mfd_font_draw(fb, f16, c_due_r - mfd_font_measure(f16, "DUE"), y, "DUE", DIMC);
+    y += 36;
+    mfd_fb_fill_rect(fb, left + 12, y, right - left - 24, 1, DIMC);
+    y += 14;
+
+    const int row_h = 52;
+    const mfd_json_val_t *rows = mfd_json_get(w, "rows");
+    int hidden = 0;
+    if (rows && rows->type == JSON_ARRAY) {
+        for (size_t i = 0; i < rows->u.arr.len; i++) {
+            const mfd_json_val_t *r = rows->u.arr.items[i];
+            if (y + 26 > bottom - 6) { hidden = (int)(rows->u.arr.len - i); break; }
+            mfd_font_draw(fb, f20, c_list, y, mfd_json_str(r, "list", ""), cg_color(r, "list_color", mfd_rgb565(0, 220, 230)));
+            char t[200];
+            cg_fit(f20, mfd_json_str(r, "task", ""), c_who - c_task - 24, t, sizeof(t));
+            mfd_font_draw(fb, f20, c_task, y, t, WHITE);
+            const mfd_json_val_t *who = mfd_json_get(r, "who");
+            if (!who || who->type != JSON_ARRAY || who->u.arr.len == 0) {
+                mfd_font_draw(fb, f20, c_who, y, "--", DIMC);
+            } else {
+                tr_chips(fb, f16, c_who, y - 2, 26, c_due_r - 90, who);
+            }
+            const char *due = mfd_json_str(r, "due", "--");
+            bool has_due = strcmp(due, "--") != 0;
+            mfd_font_draw(fb, f20, c_due_r - mfd_font_measure(f20, due), y, due, has_due ? WHITE : DIMC);
+            y += row_h;
+        }
+    }
+    if (hidden > 0) {
+        char m[40];
+        snprintf(m, sizeof(m), "+%d MORE", hidden);
+        mfd_font_draw(fb, f16, right - 18 - mfd_font_measure(f16, m), bottom - 24, m, DIMC);
+    }
+    const char *msg = mfd_json_str(w, "message", "");
+    if (msg[0]) cg_center(fb, f20, left, right, top + 200, msg, mfd_rgb565(255, 190, 40));
+}
+
+static void draw_trello_board(mfd_fb_t *fb, const mfd_json_val_t *w) {
+    const int W = fb->width, H = fb->height;
+    const mfd_color_t DIMC = mfd_rgb565(0, 90, 100);
+    const mfd_color_t WHITE = mfd_rgb565(230, 230, 230);
+    const mfd_color_t AMBER = mfd_rgb565(255, 190, 40);
+    const mfd_font_face_t *f16 = mfd_font_nearest(16);
+    const mfd_color_t CARDBG = mfd_rgb565(4, 12, 14);
+    const mfd_json_val_t *lanes = mfd_json_get(w, "lanes");
+    int n = (lanes && lanes->type == JSON_ARRAY) ? (int)lanes->u.arr.len : 0;
+    if (n <= 0) return;
+    if (n > 6) n = 6;
+    const int gap = 14, left = 24, top = 84, bottom = H - 56;
+    double col_w = (double)(W - left * 2 - gap * (n - 1)) / n;
+
+    for (int i = 0; i < n; i++) {
+        const mfd_json_val_t *ln = lanes->u.arr.items[i];
+        int x0 = left + (int)(i * (col_w + gap));
+        int x1 = x0 + (int)col_w;
+        mfd_color_t col = cg_color(ln, "color", mfd_rgb565(0, 220, 230));
+        mfd_color_t headbg = mfd_rgb565((uint8_t)(((col >> 11) & 31) * 8 / 7 / 4), 0, 0);
+        {
+            unsigned r = ((col >> 11) & 31), g = ((col >> 5) & 63), b = (col & 31);
+            headbg = (mfd_color_t)(((r / 7) << 11) | ((g / 7) << 5) | (b / 7));
+        }
+        mfd_fb_fill_rect(fb, x0, top, x1 - x0, 46, headbg);
+        mfd_fb_stroke_rect(fb, x0, top, x1 - x0, bottom - top, 2, col);
+        const mfd_json_val_t *cards = mfd_json_get(ln, "cards");
+        int nc = (cards && cards->type == JSON_ARRAY) ? (int)cards->u.arr.len : 0;
+        char title[80];
+        snprintf(title, sizeof(title), "%s  %d", mfd_json_str(ln, "title", ""), nc);
+        cg_center(fb, mfd_font_nearest(20), x0, x1, top + 10, title, col);
+
+        int y = top + 60;
+        int shown = 0;
+        for (int k = 0; k < nc; k++) {
+            const mfd_json_val_t *c = cards->u.arr.items[k];
+            char lines[3][200];
+            int nl = tr_wrap(f16, mfd_json_str(c, "task", ""), (x1 - 8) - (x0 + 16) - 4, 3, lines);
+            if (nl == 0) nl = 1, lines[0][0] = '\0';
+            const mfd_json_val_t *who = mfd_json_get(c, "who");
+            bool has_who = who && who->type == JSON_ARRAY && who->u.arr.len > 0;
+            const char *due = mfd_json_str(c, "due", "");
+            int card_h = 12 + nl * 22 + (has_who ? 8 + 24 : 0) + (due[0] ? 20 : 0) + 10;
+            if (y + card_h > bottom - 8) break;
+            mfd_fb_fill_rect(fb, x0 + 8, y, (x1 - 8) - (x0 + 8), card_h, CARDBG);
+            mfd_fb_stroke_rect(fb, x0 + 8, y, (x1 - 8) - (x0 + 8), card_h, 1, DIMC);
+            int yy = y + 8;
+            for (int li = 0; li < nl; li++) {
+                mfd_font_draw(fb, f16, x0 + 16, yy, lines[li], WHITE);
+                yy += 22;
+            }
+            if (has_who) {
+                yy += 4;
+                tr_chips(fb, f16, x0 + 16, yy, 24, x1 - 10, who);
+                yy += 28;
+            }
+            if (due[0]) {
+                char d[40];
+                snprintf(d, sizeof(d), "DUE %s", due);
+                mfd_font_draw(fb, f16, x0 + 16, yy, d, AMBER);
+            }
+            y += card_h + 10;
+            shown++;
+        }
+        if (shown < nc) {
+            char m[32];
+            snprintf(m, sizeof(m), "+%d MORE", nc - shown);
+            cg_center(fb, f16, x0, x1, bottom - 24, m, DIMC);
+        }
+        if (nc == 0) cg_center(fb, f16, x0, x1, top + 70, "NO CARDS", DIMC);
+    }
+}
+
+static void draw_trello(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    tr_header(fb, w, ctx);
+    if (strcmp(mfd_json_str(w, "mode", "list"), "board") == 0) draw_trello_board(fb, w);
+    else draw_trello_list(fb, w);
+    tr_footer(fb, w);
+}
+
 void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
                      const mfd_json_val_t *alerts_arr, const mfd_render_ctx_t *ctx) {
     mfd_fb_clear(fb, MFD_COL_BLACK);
@@ -1068,6 +1316,7 @@ void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
             else if (strcmp(t, "forecast") == 0)    draw_forecast(fb, w, ctx);
             else if (strcmp(t, "video") == 0)       draw_video_placeholder(fb, w, ctx);
             else if (strcmp(t, "calgrid") == 0)     draw_calgrid(fb, w, ctx);
+            else if (strcmp(t, "trello") == 0)      draw_trello(fb, w, ctx);
             else if (strcmp(t, "frame") == 0)       draw_frame_and_title(fb, grid_rect(fb, w), mfd_json_str(w, "title", NULL),
                                                                          mfd_color_from_name(mfd_json_str(w, "color", "gray")));
             else if (strcmp(t, "divider") == 0) {

@@ -88,9 +88,27 @@ PROFILES: dict[str, ClientProfile] = {
             {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
             {"id": "a1", "dwell_s": 30, "enabled": True, "rotate": False},
             {"id": "h1", "dwell_s": 30, "enabled": True, "rotate": False},
+        ),
+        min_font_px=16,
+        max_streams=1,
+    ),
+    # Left office TV: family display. Calendar today, week, agenda, Trello list, Trello board.
+    # Cameras are left out here; House Systems (d1) is not rotated.
+    "tv-left": ClientProfile(
+        profile="tv-left",
+        home_page="g2",
+        pages=(
+            {"id": "g2", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": False},
+            {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
         ),
         min_font_px=16,
         max_streams=1,
@@ -1258,7 +1276,8 @@ def _build_calgrid_page(mode: str, cal: CalendarStore | None, tz_name: str) -> t
         widget["title"] = "GAIA GARDENS  \u00b7  CALENDAR  \u00b7  WEEK"
         widget["page_label"] = "WEEK"
         widget["now_col"] = 0
-        widget["footer"] = "COLUMNS ARE DAYS, STARTING TODAY    \u00b7    4:00 AM - 11:00 PM    \u00b7    COLOR = CALENDAR"
+        # Short note so it ends well before the legend, which starts at legend_x.
+        widget["footer"] = "COLUMNS ARE DAYS, STARTING TODAY"
         widget["legend"] = [{"label": n, "color": list(c)} for n, c in CAL_COLUMNS]
         widget["legend_x"] = 620
         cols = [{"label": d.strftime("%a %d").upper(), "today": i == 0} for i, d in enumerate(days)]
@@ -1321,6 +1340,136 @@ def build_page_g3(store, client_id, tz_name, cameras=(), cal=None, trello=None, 
     return _build_calgrid_page("week", cal, tz_name)
 
 
+# ---------------------------------------------------------------------------
+# Trello list (t1, updated with ASSIGNED chips) and Trello board (t2).
+# Pixel layout matches the approved mockups; the client paints "trello" widgets.
+# ---------------------------------------------------------------------------
+
+WHO_COLORS: dict[str, tuple[int, int, int]] = {
+    "ELMER": (80, 160, 255),
+    "ARTHUR": (190, 190, 190),   # Arthur's label is black; drawn gray so it shows on black
+    "CHARLES": (255, 120, 190),
+    "BUFORD": (255, 150, 40),
+    "HENRY": (180, 120, 255),
+    "ROUTINE": (60, 210, 110),
+    "JUSTIN": (255, 200, 60),
+    "ALE": (0, 210, 220),
+}
+WHO_OTHER: tuple[int, int, int] = (200, 200, 200)
+
+TRELLO_LIST_COLORS: dict[str, tuple[int, int, int]] = {
+    "TODAY": (40, 220, 90),
+    "DOING": (255, 190, 40),
+    "THIS WEEK": (0, 220, 230),
+    "DONE THIS WEEK": (120, 220, 160),
+    "BLOCKED": (255, 90, 80),
+}
+
+# List view shows the same three lists as before.
+TRELLO_LIST_VIEW_LISTS: tuple[str, ...] = ("Today", "Doing", "This Week")
+# Board lanes in display order: (display title, Trello list name)
+TRELLO_BOARD_LANES: tuple[tuple[str, str], ...] = (
+    ("THIS WEEK", "This Week"),
+    ("TODAY", "Today"),
+    ("DOING", "Doing"),
+    ("DONE THIS WEEK", "Done Today"),
+    ("BLOCKED", "Blocked"),
+)
+
+
+def _member_short(name: str) -> str:
+    n = (name or "").strip()
+    low = n.lower()
+    if "justin" in low:
+        return "JUSTIN"
+    if "alejandra" in low or low == "ale":
+        return "ALE"
+    return n.split()[0].upper() if n else ""
+
+
+def _assigned(card) -> list[dict]:
+    """Person labels first, then Trello members; duplicates removed."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    names = [str(x).strip().upper() for x in card.labels if str(x).strip()]
+    names += [_member_short(m) for m in getattr(card, "members", ()) or ()]
+    for n in names:
+        if not n or n in seen:
+            continue
+        seen.add(n)
+        out.append({"label": n, "color": list(WHO_COLORS.get(n, WHO_OTHER))})
+    return out
+
+
+def _trello_footer_right(trello, now: int, tz_name: str) -> str:
+    if not trello or not trello.configured:
+        return "TRELLO UNAVAILABLE"
+    if trello.last_error:
+        return "TRELLO DATA ERROR"
+    return _snapshot_note(trello, now, tz_name)
+
+
+def _trello_widget(mode: str, trello, tz_name: str) -> dict:
+    now = int(time.time())
+    return {
+        "id": f"trello_{mode}",
+        "type": "trello",
+        "mode": mode,
+        "page_label": "LIST" if mode == "list" else "BOARD",
+        "title": "GAIA GARDENS  \u00b7  TRELLO TASKS" if mode == "list" else "GAIA GARDENS  \u00b7  TRELLO BOARD",
+        "footer_right": _trello_footer_right(trello, now, tz_name),
+        "ts": int(getattr(trello, "snapshot_generated_ts", 0) or now) if trello else now,
+        "stale_after_s": 3 * 3600,
+        "stale": bool(trello.last_error) if trello else True,
+    }
+
+
+def build_page_t1_v2(trello, tz_name: str) -> tuple[str, list[dict]]:
+    w = _trello_widget("list", trello, tz_name)
+    w["footer"] = "ASSIGNED SHOWS THE PERSON LABEL AND ANY TRELLO MEMBER ON THE CARD"
+    rows: list[dict] = []
+    if not trello or not trello.configured:
+        w["message"] = "TRELLO UNAVAILABLE"
+    else:
+        order = {n.lower(): i for i, n in enumerate(TRELLO_LIST_VIEW_LISTS)}
+        cards = [c for c in trello.cards if c.list_name.strip().lower() in order]
+        cards.sort(key=lambda c: order[c.list_name.strip().lower()])
+        for c in cards:
+            ln = c.list_name.strip().upper()
+            rows.append({
+                "list": ln,
+                "list_color": list(TRELLO_LIST_COLORS.get(ln, (0, 220, 230))),
+                "task": _ascii_display(c.name).strip(),
+                "who": _assigned(c),
+                "due": c.due or "--",
+            })
+        board = trello.board_name.upper() if trello.board_name else "TRELLO BOARD"
+        w["subtitle"] = f"{board}  \u00b7  {len(cards)} OPEN"
+    w["rows"] = rows
+    return "TRELLO TASKS", [w]
+
+
+def build_page_t2(store=None, client_id: str = "", tz_name: str = "America/Chicago", cameras=(),
+                  cal=None, trello=None, page_i: int = 1, page_n: int = 1) -> tuple[str, list[dict]]:
+    """T2: Trello board, swim lanes This Week, Today, Doing, Done This Week, Blocked (read-only)."""
+    w = _trello_widget("board", trello, tz_name)
+    w["footer"] = "SWIM LANES    \u00b7    DONE TODAY IS SHOWN AS DONE THIS WEEK"
+    lanes = []
+    for title, src in TRELLO_BOARD_LANES:
+        cards = []
+        if trello and trello.configured:
+            for c in trello.cards:
+                if c.list_name.strip().lower() == src.lower():
+                    cards.append({
+                        "task": _ascii_display(c.name).strip(),
+                        "who": _assigned(c),
+                        "due": c.due or "",
+                    })
+        lanes.append({"title": title, "color": list(TRELLO_LIST_COLORS[title]), "cards": cards})
+    w["lanes"] = lanes
+    return "TRELLO BOARD", [w]
+
+
 def build_page(
     page_id: str,
     store: HAStore,
@@ -1349,7 +1498,9 @@ def build_page(
     if page_id == "g3":
         return build_page_g3(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "t1":
-        return build_page_t1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+        return build_page_t1_v2(trello, tz_name)
+    if page_id == "t2":
+        return build_page_t2(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "a1":
         return build_page_a1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "h1":

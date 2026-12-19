@@ -21,6 +21,8 @@ class TrelloCard:
     due: str | None
     labels: tuple[str, ...]
     due_complete: bool = False
+    members: tuple[str, ...] = ()
+    label_colors: tuple[str, ...] = ()
 
 
 class TrelloStore:
@@ -81,6 +83,8 @@ class TrelloStore:
                 name=str(c.get("name", "")),
                 due=due,
                 labels=tuple(str(x) for x in c.get("labels", []) if x),
+                members=tuple(str(x) for x in (c.get("members") or []) if x),
+                label_colors=tuple(str(x) for x in (c.get("label_colors") or []) if x),
                 due_complete=bool(c.get("due_complete")),
             ))
         self.cards = cards
