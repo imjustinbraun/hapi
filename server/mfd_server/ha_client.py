@@ -91,6 +91,11 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     "sensor.basement_subpanel_b2_power",
     "sensor.main_panel_1_c5_power",
     "sensor.outside_lighting_power",
+    # Dining room light circuits (d1 dining aggregate), added Dec 21, 2026
+    "sensor.living_room_front_up_power",
+    "sensor.living_room_front_down_power",
+    "sensor.living_room_back_1_power",
+    "sensor.living_room_back_2_power",
     # Security & locks
     "alarm_control_panel.gaia_gardens_alarm",
     "lock.kitchen",
@@ -141,7 +146,26 @@ HISTORY_ENTITIES: tuple[str, ...] = (
     "sensor.basement_subpanel_b2_power",
     "sensor.main_panel_1_c5_power",
     "sensor.outside_lighting_power",
+    # Room electrics added to d1 Dec 21, 2026
+    "sensor.kitchen_power",
+    "sensor.living_room_power",
+    # Dining room lights (SwitchBot relays, entity ids living_room_* but labeled Dining Room)
+    "sensor.living_room_front_up_power",
+    "sensor.living_room_front_down_power",
+    "sensor.living_room_back_1_power",
+    "sensor.living_room_back_2_power",
 )
+
+# Derived display-only series: sum of member series, for room aggregates that
+# Home Assistant does not already provide as a group sensor.
+DERIVED_SUMS: dict[str, tuple[str, ...]] = {
+    "mfd.dining_room_power": (
+        "sensor.living_room_front_up_power",
+        "sensor.living_room_front_down_power",
+        "sensor.living_room_back_1_power",
+        "sensor.living_room_back_2_power",
+    ),
+}
 
 
 @dataclass
@@ -197,6 +221,66 @@ def _bucket_history(points: list[tuple[int, float]], now_ts: int, step_s: int = 
     return Series24h(t0=t0, step_s=step_s, values=values)
 
 
+STEP_S = 60            # d1 sparkline resolution: 1-minute step buckets over 24 h
+STEP_COUNT = 1440
+MISSING_MIN_S = 120    # unavailable/unknown shorter than this is treated as a blip, not missing data
+
+
+def _step_history(
+    events: list[tuple[int, float | None]],
+    now_ts: int,
+    step_s: int = STEP_S,
+    count: int = STEP_COUNT,
+) -> Series24h:
+    """Step series: each bucket holds the value in effect at the end of the bucket.
+
+    events: (ts, value) sorted by ts; value None marks the start of an unavailable/unknown
+    stretch. The last known value is held across normal reporting gaps (HA only records
+    changes), so flat stretches stay drawn. Buckets inside a missing stretch, or before the
+    first known value, are None so the renderers leave a gap.
+    """
+    t1 = (now_ts // step_s) * step_s
+    t0 = t1 - count * step_s
+    ev = sorted(events, key=lambda e: e[0])
+    cleaned: list[tuple[int, float | None]] = []
+    for i, (ts, val) in enumerate(ev):
+        if val is None:
+            nxt = ev[i + 1][0] if i + 1 < len(ev) else now_ts
+            if nxt - ts < MISSING_MIN_S:
+                continue
+        cleaned.append((ts, val))
+    values: list[float | None] = []
+    j = 0
+    cur: float | None = None
+    for i in range(count):
+        end = t0 + (i + 1) * step_s
+        while j < len(cleaned) and cleaned[j][0] < end:
+            cur = cleaned[j][1]
+            j += 1
+        values.append(None if cur is None else round(cur, 1))
+    return Series24h(t0=t0, step_s=step_s, values=values)
+
+
+def _sum_events(members: list[list[tuple[int, float | None]]]) -> list[tuple[int, float | None]]:
+    """Sum several step event lists. Missing where any member is missing or not yet known."""
+    times = sorted({ts for m in members for ts, _ in m})
+    idx = [0] * len(members)
+    cur: list[float | None] = [None] * len(members)
+    seen = [False] * len(members)
+    out: list[tuple[int, float | None]] = []
+    for t in times:
+        for k, m in enumerate(members):
+            while idx[k] < len(m) and m[idx[k]][0] <= t:
+                cur[k] = m[idx[k]][1]
+                seen[k] = True
+                idx[k] += 1
+        if not all(seen) or any(c is None for c in cur):
+            out.append((t, None))
+        else:
+            out.append((t, float(sum(c for c in cur if c is not None))))
+    return out
+
+
 class HAStore:
     """Read-only Home Assistant state, 24h history, 7d furnace & weather forecast store."""
 
@@ -215,6 +299,8 @@ class HAStore:
 
         self.states: dict[str, EntityState] = {}
         self.history: dict[str, Series24h] = {}
+        # Higher-resolution step series for the d1 tile sparklines (Dec 21, 2026).
+        self.history_step: dict[str, Series24h] = {}
         self.furnace_daily: list[tuple[str, float]] = []
         self.weather_forecast: list[dict] = []
         self.connected: bool = False
@@ -253,6 +339,22 @@ class HAStore:
             chunk = [v for v in vals[lo:hi] if v is not None]
             out.append(round(sum(chunk) / len(chunk), 1) if chunk else None)
         return out
+
+    def spark_step(self, entity_id: str) -> list[float | None]:
+        """1-minute step series (24 h) for d1 tile sparklines; None marks missing data."""
+        ser = self.history_step.get(entity_id)
+        if not ser or not ser.values:
+            return []
+        return list(ser.values)
+
+    def derived_float(self, key: str) -> float | None:
+        members = DERIVED_SUMS.get(key)
+        if not members:
+            return self.get_float(key)
+        vals = [self.get_float(m) for m in members]
+        if any(v is None for v in vals):
+            return None
+        return float(sum(v for v in vals if v is not None))
 
     def trend_30m(self, entity_id: str) -> str | None:
         ser = self.history.get(entity_id)
@@ -484,6 +586,7 @@ class HAStore:
             async with session.get(url24, headers=headers) as resp:
                 if resp.status == 200:
                     payload = await resp.json()
+                    step_events: dict[str, list[tuple[int, float | None]]] = {}
                     for series_raw in payload:
                         if not series_raw:
                             continue
@@ -491,17 +594,29 @@ class HAStore:
                         if not eid:
                             continue
                         pts: list[tuple[int, float]] = []
+                        events: list[tuple[int, float | None]] = []
                         for item in series_raw:
                             st = item.get("state")
+                            ts = _parse_iso_ts(item.get("last_changed") or item.get("last_updated"))
                             if st in (None, "unknown", "unavailable", ""):
+                                events.append((ts, None))
                                 continue
                             try:
                                 val = float(st)
                             except ValueError:
+                                events.append((ts, None))
                                 continue
-                            ts = _parse_iso_ts(item.get("last_changed") or item.get("last_updated"))
                             pts.append((ts, val))
+                            events.append((ts, val))
                         self.history[eid] = _bucket_history(pts, now_ts)
+                        step_events[eid] = events
+                        self.history_step[eid] = _step_history(events, now_ts)
+
+                    for dkey, members in DERIVED_SUMS.items():
+                        if all(m in step_events for m in members):
+                            self.history_step[dkey] = _step_history(
+                                _sum_events([step_events[m] for m in members]), now_ts
+                            )
 
             # 2. 7-day Gas Furnace daily hours from recorder long-term statistics.
             # The counter resets at local midnight, but the daily "max" bucket can include the

@@ -70,7 +70,28 @@ MOTION_SENSORS: tuple[tuple[str, tuple[str, str]], ...] = (
     ("binary_sensor.justin_s_office_window_motion", ("OFFICE", "WINDOW")),
 )
 
-# 8-tile electrics grid (4 cols x 2 rows)
+# Motion tags drawn at the bottom-left of d1 room tiles: room index -> [(entity, tag, width)]
+ROOM_MOTION_TAGS: dict[int, tuple[tuple[str, str, int], ...]] = {
+    0: (("binary_sensor.ales_office_presence_motion", "ALE", 2),),
+    7: (
+        ("binary_sensor.contact_sensor_b9bc", "FD", 2),
+        ("binary_sensor.living_room_motion", "LR", 2),
+        ("binary_sensor.living_room_front_window_motion", "LR F", 2),
+        ("binary_sensor.living_room_back_window_motion", "LR B", 2),
+    ),
+    8: (("binary_sensor.dining_room_dining_room_window_back_motion", "DIN WIN", 2),),
+    9: (
+        ("binary_sensor.contact_sensor_25b2", "K DR", 2),
+        ("binary_sensor.kitchen_coffee_station_window_motion", "COFFEE", 2),
+    ),
+    10: (
+        ("binary_sensor.contact_sensor_be8c", "OF DR", 2),
+        ("binary_sensor.justin_s_office_window_motion", "OF WIN", 2),
+    ),
+    11: (("binary_sensor.contact_sensor_2663", "SUN DR", 2),),
+}
+
+# Electrics tiles (5 cols x 2 rows + 2 on the bottom row), Dec 21, 2026
 ELECTRICS_TILES: tuple[tuple[str, str], ...] = (
     ("TOTAL PWR", "sensor.total_power_consumption"),
     ("BSMT SUB", "sensor.basement_subpanel"),
@@ -80,6 +101,12 @@ ELECTRICS_TILES: tuple[tuple[str, str], ...] = (
     ("OFFICE PWR", "sensor.basement_subpanel_b2_power"),
     ("LAUNDRY", "sensor.main_panel_1_c5_power"),
     ("EXT LTG", "sensor.outside_lighting_power"),
+    # Added Dec 21, 2026 (Justin): room electrics. Kitchen and Living Room use the
+    # existing HA group sensors; Dining is the sum of its four light circuits.
+    # Justin's Office is already shown above as OFFICE PWR (subpanel B2).
+    ("KITCHEN", "sensor.kitchen_power"),
+    ("LIVING RM", "sensor.living_room_power"),
+    ("DINING", "mfd.dining_room_power"),
 )
 
 # Known Protect cameras for status roster on c1
@@ -411,7 +438,7 @@ def build_page_d1(
             co2v = store.get_float("sensor.master_bedroom_aqm_co2_clean")
             if co2v is None:
                 co2v = store.get_float("sensor.master_bedroom_aqm_co2")
-            pm_s = f"PM{round(pm)}" if pm is not None else "PM-"
+            pm_s = f"PM {round(pm)}" if pm is not None else "PM -"
             co2_s = f"CO2 {round(co2v)}" if co2v is not None else "CO2 -"
             sub_txt = f"{pm_s} {co2_s}"
             if pm is None and co2v is None:
@@ -437,15 +464,15 @@ def build_page_d1(
                         if co2v is not None:
                             break
                     if co2v is not None:
-                        sub_txt = f"PM{round(sv)} CO2 {round(co2v)}"
+                        sub_txt = f"PM {round(sv)} CO2 {round(co2v)}"
                         if co2v >= 1200:
                             sub_col = "red"
                         elif co2v >= 900 and sub_col == "green":
                             sub_col = "amber"
 
-        pts = store.spark_compact(t_eid, buckets=32)
+        pts = store.spark_step(t_eid)
         if sub_kind == "master_air" and not any(v is not None for v in pts):
-            pts = store.spark_compact("sensor.master_bedroom_aqm_temperature", buckets=32)
+            pts = store.spark_step("sensor.master_bedroom_aqm_temperature")
         widgets.append({
             "id": f"rm_{idx}",
             "type": "tile",
@@ -467,13 +494,15 @@ def build_page_d1(
             "stale": stale_ha or (t is None),
         })
 
-    # 3. Bottom-left: 8 Electrics / Power tiles (4 cols x 2 rows, x=0..24, y=12..20)
+    # 3. Electrics / Power tiles. Dec 21, 2026: 5 columns x 2 rows (x=0..30, y=12..20)
+    #    plus the bottom row freed by moving the motion blocks and by narrowing the
+    #    furnace/forecast panels (x=18..30, y=20..25).
+    electric_slots = [(c * 6, 12) for c in range(5)] + [(c * 6, 16) for c in range(5)] + [(18, 20), (24, 20)]
     for idx, (label, p_eid) in enumerate(ELECTRICS_TILES):
-        col = idx % 4
-        row = idx // 4
-        x = col * 6
-        y = 12 + row * 4
-        w = store.get_float(p_eid)
+        if idx >= len(electric_slots):
+            break
+        x, y = electric_slots[idx]
+        w = store.derived_float(p_eid)
         if w is None:
             v_str, u_str, col_c = "--", "W", "gray"
         elif w >= 1000.0:
@@ -483,11 +512,11 @@ def build_page_d1(
             v_str, u_str = f"{w:.0f}", "W"
             col_c = "green" if w > 5.0 else "gray"
 
-        pts = store.spark_compact(p_eid, buckets=28)
+        pts = store.spark_step(p_eid)
         widgets.append({
             "id": f"pwr_{idx}",
             "type": "tile",
-            "rect": [x, y, 6, 4],
+            "rect": [x, y, 6, 4] if y < 20 else [x, y, 6, 5],
             "label": label,
             "val": v_str,
             "unit": u_str,
@@ -558,23 +587,35 @@ def build_page_d1(
         "stale": stale_ha,
     })
 
-    motion_items = []
-    for m_eid, m_lines in MOTION_SENSORS:
+    # Motion indicators moved to the bottom-left of each room temperature tile
+    # (Justin, Dec 21, 2026), freeing the old MOTION block at [18, 20, 6, 5].
+    motion_state: dict[str, str] = {}
+    for m_eid, _m_lines in MOTION_SENSORS:
         m_st = store.get(m_eid)
         ms = (m_st.state or "").lower() if m_st else "unknown"
-        state = "motion" if ms == "on" else ("clear" if ms == "off" else "unknown")
-        motion_items.append({"lines": list(m_lines), "state": state})
-    widgets.append({
-        "id": "st_motion",
-        "type": "motiongrid",
-        "rect": [18, 20, 6, 5],
-        "title": "MOTION",
-        "cols": 3,
-        "items": motion_items,
-        "ts": store.last_event_ts or now,
-        "stale_after_s": 900,
-        "stale": stale_ha,
-    })
+        motion_state[m_eid] = "motion" if ms == "on" else ("clear" if ms == "off" else "unknown")
+    for ridx, tags in ROOM_MOTION_TAGS.items():
+        col = ridx % 6
+        row = ridx // 6
+        tx = col * 8
+        ty = 2 + row * 5 + 4  # bottom grid row of the room tile
+        lx = tx
+        for k, (m_eid, tag, tw) in enumerate(tags):
+            stt = motion_state.get(m_eid, "unknown")
+            color = "amber" if stt == "motion" else ("gray" if stt == "clear" else "dim")
+            widgets.append({
+                "id": f"mot_{ridx}_{k}",
+                "type": "label",
+                "rect": [lx, ty, tw, 1],
+                "text": tag,
+                "size": "small",
+                "color": color,
+                "align": "left",
+                "ts": store.last_event_ts or now,
+                "stale_after_s": 900,
+                "stale": stale_ha,
+            })
+            lx += tw
 
     # 5. Bottom-right top: Gas Furnace Use daily bar chart (14 days) (x=24..48, y=12..19)
     from datetime import timedelta
@@ -600,7 +641,7 @@ def build_page_d1(
     widgets.append({
         "id": "furnace_chart",
         "type": "barchart",
-        "rect": [24, 12, 24, 7],
+        "rect": [30, 12, 18, 7],
         "title": title_f,
         "unit": "h",
         "bars": bars,
@@ -632,7 +673,7 @@ def build_page_d1(
     widgets.append({
         "id": "wx_fc",
         "type": "forecast",
-        "rect": [24, 19, 24, 6],
+        "rect": [30, 19, 18, 6],
         "title": "6-DAY WEATHER FORECAST",
         "days": fc_days,
         "ts": store.last_history_ts or now,
