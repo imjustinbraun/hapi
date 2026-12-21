@@ -504,4 +504,6 @@ class MFDServer:
         app.router.add_get("/ws", self.handle_ws)
         from .configurator import setup_configurator
         setup_configurator(app, self)
+        from .viewer import setup_viewer
+        setup_viewer(app, self)
         return app
