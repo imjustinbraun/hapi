@@ -1,0 +1,1459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MFD Display Viewer</title>
+<style>
+  :root {
+    --bg: #030608;
+    --bar: #081014;
+    --line: #1b3842;
+    --cyan: #00d8f0;
+    --green: #00e060;
+    --amber: #ffb000;
+    --red: #ff3030;
+    --text: #d6ecf0;
+    --dim: #6c8d96;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.3 "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    overflow: hidden;
+    display: flex; flex-direction: column;
+  }
+  #topbar {
+    flex: 0 0 auto;
+    background: var(--bar);
+    border-bottom: 1px solid var(--line);
+    padding: 7px 14px;
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    z-index: 10;
+  }
+  body.fs #topbar { display: none; }
+  .brand {
+    color: var(--cyan); font-weight: bold; letter-spacing: 2px; font-size: 14px;
+    margin-right: 4px;
+  }
+  .group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .sep { width: 1px; height: 20px; background: var(--line); }
+  button, a.btn {
+    background: #0c1d24; color: var(--text); border: 1px solid #224d5b;
+    border-radius: 3px; padding: 4px 10px; font: inherit; cursor: pointer;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+  }
+  button:hover, a.btn:hover { background: #132d37; border-color: var(--cyan); }
+  button.active {
+    background: #0d333d; color: var(--cyan); border-color: var(--cyan); font-weight: bold;
+  }
+  button.pill { padding: 3px 8px; font-size: 12px; }
+  button.pill.active { background: #123e2a; color: var(--green); border-color: var(--green); }
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; display: inline-block;
+    background: var(--dim);
+  }
+  .dot.on { background: var(--green); box-shadow: 0 0 6px var(--green); }
+  .dot.warn { background: var(--amber); }
+  .dot.err { background: var(--red); }
+  .spacer { flex: 1 1 auto; }
+  .status { font-size: 12px; color: var(--dim); display: inline-flex; align-items: center; gap: 6px; }
+  #stageWrap {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex; align-items: center; justify-content: center;
+    padding: 8px;
+    background: #000;
+  }
+  body.fs #stageWrap { padding: 0; }
+  #stage {
+    position: relative;
+    width: min(100%, calc((100vh - 58px) * 16 / 9));
+    aspect-ratio: 16 / 9;
+    max-height: 100%;
+    background: #000;
+    box-shadow: 0 0 0 1px #142830;
+  }
+  body.fs #stage {
+    width: min(100vw, calc(100vh * 16 / 9));
+    box-shadow: none;
+  }
+  #mfd {
+    width: 100%; height: 100%; display: block;
+    image-rendering: auto;
+  }
+  #camVideo {
+    position: absolute;
+    display: none;
+    background: #000;
+    object-fit: contain;
+    pointer-events: none;
+  }
+  #camVideo.live { display: block; }
+  #fsHint {
+    position: fixed; top: 8px; right: 10px; z-index: 20;
+    display: none; opacity: 0.4;
+  }
+  body.fs #fsHint { display: block; }
+  #fsHint:hover { opacity: 1; }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <span class="brand">MFD VIEWER</span>
+  <div class="group" id="screenBtns"></div>
+  <div class="sep"></div>
+  <div class="group" id="rotBtns"></div>
+  <button id="modeBtn" class="pill active" title="Follow live rotation">AUTO</button>
+  <span class="spacer"></span>
+  <span class="status" id="wsStatus"><span class="dot warn"></span>CONNECTING</span>
+  <a class="btn" href="/configurator/">CONFIG</a>
+  <button id="fsBtn" title="Toggle fullscreen (F)">FULL</button>
+</div>
+<button id="fsHint" title="Exit fullscreen (Esc)">EXIT FULL</button>
+
+<div id="stageWrap">
+  <div id="stage">
+    <canvas id="mfd" width="1920" height="1080"></canvas>
+    <video id="camVideo" autoplay muted playsinline></video>
+  </div>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const W = 1920, H = 1080;
+  const CW = W / 48, CH = H / 27;
+
+  const COLORS = {
+    black:   "#000000",
+    white:   "#E8E8E8",
+    green:   "#00E060",
+    cyan:    "#00D8F0",
+    amber:   "#FFB000",
+    red:     "#FF3030",
+    magenta: "#FF40FF",
+    gray:    "#707070",
+    dim:     "#303030",
+  };
+
+  const FONT_SIZES = [16, 20, 24, 28, 32, 40, 56, 88, 120];
+  const FONT_NAME_MAP = {
+    micro: 16, small: 20, compact: 24, fine: 28,
+    label: 32, body: 40, value: 56, hero: 88, giant: 120,
+  };
+  const FACES = FONT_SIZES.map(sz => ({
+    px: sz,
+    adv: Math.max(8, Math.round(sz * 0.6)),
+    cellH: Math.round(sz * 1.15),
+    font: "bold " + sz + 'px "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  }));
+
+  function nearestFace(px) {
+    let best = FACES[0], diff = Math.abs(best.px - px);
+    for (let i = 1; i < FACES.length; i++) {
+      const d = Math.abs(FACES[i].px - px);
+      if (d < diff) { best = FACES[i]; diff = d; }
+    }
+    return best;
+  }
+  function fontSizeFromName(name) {
+    return FONT_NAME_MAP[name] || 40;
+  }
+  function colorFromName(name) {
+    return COLORS[name] || COLORS.white;
+  }
+  function rgbStr(r, g, b) {
+    return "rgb(" + (r | 0) + "," + (g | 0) + "," + (b | 0) + ")";
+  }
+  function cgColor(obj, key, def) {
+    const v = obj && obj[key];
+    if (Array.isArray(v) && v.length === 3) return rgbStr(v[0], v[1], v[2]);
+    if (typeof v === "string" && COLORS[v]) return COLORS[v];
+    return def;
+  }
+  function parseRgb(col) {
+    if (col.startsWith("#") && col.length === 7) {
+      return [parseInt(col.slice(1, 3), 16), parseInt(col.slice(3, 5), 16), parseInt(col.slice(5, 7), 16)];
+    }
+    const m = /rgb\((\d+),(\d+),(\d+)\)/.exec(col);
+    if (m) return [+m[1], +m[2], +m[3]];
+    return [0, 216, 240];
+  }
+  function scaleColor(col, div) {
+    const p = parseRgb(col);
+    return rgbStr(Math.floor(p[0] / div), Math.floor(p[1] / div), Math.floor(p[2] / div));
+  }
+
+  const canvas = document.getElementById("mfd");
+  const ctx = canvas.getContext("2d");
+  const videoEl = document.getElementById("camVideo");
+  const screenBtnsEl = document.getElementById("screenBtns");
+  const rotBtnsEl = document.getElementById("rotBtns");
+  const modeBtn = document.getElementById("modeBtn");
+  const wsStatusEl = document.getElementById("wsStatus");
+  const fsBtn = document.getElementById("fsBtn");
+  const fsHint = document.getElementById("fsHint");
+
+  function fillRect(x, y, w, h, col) {
+    if (w <= 0 || h <= 0) return;
+    ctx.fillStyle = col;
+    ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+  }
+  function strokeRect(x, y, w, h, t, col) {
+    if (w <= 0 || h <= 0) return;
+    ctx.fillStyle = col;
+    const rx = Math.round(x), ry = Math.round(y), rw = Math.round(w), rh = Math.round(h);
+    ctx.fillRect(rx, ry, rw, t);
+    ctx.fillRect(rx, ry + rh - t, rw, t);
+    ctx.fillRect(rx, ry, t, rh);
+    ctx.fillRect(rx + rw - t, ry, t, rh);
+  }
+  function hline(x, y, len, col) { fillRect(x, y, len, 1, col); }
+  function vline(x, y, len, col) { fillRect(x, y, 1, len, col); }
+  function dashedHline(x, y, len, dash, gap, col) {
+    ctx.fillStyle = col;
+    const step = dash + gap;
+    for (let cx = 0; cx < len; cx += step) {
+      const w = Math.min(dash, len - cx);
+      ctx.fillRect(Math.round(x + cx), Math.round(y), Math.round(w), 1);
+    }
+  }
+  function drawLine(x0, y0, x1, y1, t, col) {
+    ctx.strokeStyle = col;
+    ctx.lineWidth = t;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+  function fillTriangle(x0, y0, x1, y1, x2, y2, col) {
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.closePath();
+    ctx.fill();
+  }
+  function measureText(face, s) {
+    if (!s) return 0;
+    return Array.from(String(s)).length * face.adv;
+  }
+  function drawText(face, x, y, s, col, maxW) {
+    if (!s) return 0;
+    const str = String(s).split("\n")[0];
+    ctx.font = face.font;
+    ctx.fillStyle = col;
+    ctx.textBaseline = "top";
+    ctx.textAlign = "left";
+    const yOff = Math.round((face.cellH - face.px) * 0.45);
+    if (maxW && maxW > 0) ctx.fillText(str, Math.round(x), Math.round(y + yOff), Math.round(maxW));
+    else ctx.fillText(str, Math.round(x), Math.round(y + yOff));
+    return measureText(face, str);
+  }
+  function drawAligned(face, x, y, w, align, s, col) {
+    const str = String(s == null ? "" : s);
+    const tw = measureText(face, str);
+    if (tw > w && w > 0) {
+      drawText(face, x, y, str, col, w);
+      return;
+    }
+    let dx = x;
+    if (align === "center") dx = x + Math.floor((w - tw) / 2);
+    else if (align === "right") dx = x + w - tw;
+    drawText(face, dx, y, str, col);
+  }
+  function cgCenter(face, x0, x1, y, s, col) {
+    const tw = measureText(face, s);
+    drawText(face, x0 + Math.floor(((x1 - x0) - tw) / 2), y, s, col);
+  }
+  function cgFit(face, s, maxW) {
+    const str = String(s == null ? "" : s);
+    if (measureText(face, str) <= maxW) return str;
+    const chars = Array.from(str);
+    while (chars.length > 0) {
+      chars.pop();
+      const trial = chars.join("") + "\u2026";
+      if (measureText(face, trial) <= maxW) return trial;
+    }
+    return "";
+  }
+  function trWrap(face, text, maxW, maxLines) {
+    const words = String(text == null ? "" : text).trim().split(/\s+/).filter(Boolean);
+    const lines = [];
+    let cur = "";
+    let overflow = false;
+    for (let i = 0; i < words.length; i++) {
+      const word = words[i];
+      const trial = cur ? cur + " " + word : word;
+      if (measureText(face, trial) <= maxW) {
+        cur = trial;
+      } else {
+        if (cur) {
+          if (lines.length < maxLines - 1) {
+            lines.push(cur);
+            cur = word;
+          } else {
+            lines.push(cur + " " + word);
+            cur = "";
+            overflow = true;
+            break;
+          }
+        } else {
+          lines.push(word);
+          if (lines.length >= maxLines) { overflow = i + 1 < words.length; break; }
+        }
+      }
+    }
+    if (cur && lines.length < maxLines) lines.push(cur);
+    if (overflow && lines.length > 0) {
+      const last = lines[lines.length - 1];
+      if (!last.endsWith("\u2026")) lines[lines.length - 1] = last + "\u2026";
+    }
+    return lines.map(l => cgFit(face, l, maxW));
+  }
+
+  function gridRect(w) {
+    const a = w.rect;
+    if (Array.isArray(a) && a.length === 4) {
+      return { x: a[0] * CW, y: a[1] * CH, w: a[2] * CW, h: a[3] * CH };
+    }
+    return { x: 0, y: 0, w: W, h: H };
+  }
+
+  const rctx = {
+    timeOffsetS: 0,
+    utcOffsetS: -21600,
+    linkDown: true,
+    flashOn: true,
+  };
+
+  function syncedNowS() {
+    return Math.floor(Date.now() / 1000) + rctx.timeOffsetS;
+  }
+  function syncedLocalDate() {
+    return new Date((syncedNowS() + rctx.utcOffsetS) * 1000);
+  }
+  const DAYS = ["SUN","MON","TUE","WED","THU","FRI","SAT"];
+  const MONS = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
+  function clockStr(doubleSpace) {
+    const d = syncedLocalDate();
+    const dd = String(d.getUTCDate()).padStart(2, "0");
+    const hh = String(d.getUTCHours()).padStart(2, "0");
+    const mm = String(d.getUTCMinutes()).padStart(2, "0");
+    const sp = doubleSpace ? "  " : " ";
+    return DAYS[d.getUTCDay()] + " " + dd + " " + MONS[d.getUTCMonth()] + sp + hh + ":" + mm;
+  }
+
+  function isWidgetStale(w) {
+    if (w.stale) return true;
+    const ts = Number(w.ts || 0);
+    const sa = Number(w.stale_after_s || 0);
+    if (ts > 0 && sa > 0 && (syncedNowS() - ts) > sa) return true;
+    return false;
+  }
+
+  function drawFrameAndTitle(r, title, borderCol) {
+    const pad = 6;
+    const fx = r.x + pad, fy = r.y + pad, fw = r.w - pad * 2, fh = r.h - pad * 2;
+    if (fw <= 4 || fh <= 4) return;
+    strokeRect(fx, fy + 10, fw, fh - 10, 2, borderCol);
+    if (title) {
+      const f = nearestFace(28);
+      const tw = measureText(f, title);
+      fillRect(fx + 14, fy, tw + 16, f.cellH, COLORS.black);
+      drawText(f, fx + 22, fy, title, COLORS.cyan);
+    }
+  }
+
+  function drawStaleTag(r) {
+    const f = nearestFace(28);
+    const tag = "STALE";
+    const tw = measureText(f, tag);
+    const x = r.x + r.w - tw - 18, y = r.y + 8;
+    fillRect(x - 6, y, tw + 12, f.cellH, COLORS.amber);
+    drawText(f, x, y, tag, COLORS.black);
+  }
+
+  function drawHeader(w) {
+    const r = gridRect(w);
+    const fTitle = nearestFace(40), fSub = nearestFace(32);
+    const ty = r.y + Math.floor((r.h - fTitle.cellH) / 2);
+    drawText(fTitle, r.x + 16, ty, w.title || "MFD", COLORS.white);
+    drawAligned(fTitle, r.x, ty, r.w, "center", clockStr(false), COLORS.cyan);
+
+    const right = w.right || w.outdoor;
+    const pg = w.page || {};
+    const pi = pg.i != null ? pg.i : 1, pn = pg.n != null ? pg.n : 1;
+    let rightBuf = "P" + pi + "/" + pn;
+    if (right) {
+      const rl = right.label != null ? right.label : "OUT";
+      const rv = right.value != null ? right.value : "--";
+      const rs = right.src != null ? right.src : "";
+      rightBuf = rl + " " + rv + " " + rs + "   P" + pi + "/" + pn;
+    }
+    const sy = r.y + Math.floor((r.h - fSub.cellH) / 2);
+    drawAligned(fSub, r.x, sy, r.w - 16, "right", rightBuf, COLORS.white);
+    fillRect(r.x, r.y + r.h - 3, r.w, 3, COLORS.cyan);
+  }
+
+  function drawFooter(w) {
+    const r = gridRect(w);
+    fillRect(r.x, r.y, r.w, 2, COLORS.gray);
+    const f = nearestFace(28);
+    const cy = r.y + Math.floor((r.h - f.cellH) / 2);
+    let cx = r.x + 16;
+    for (const c of (w.chips || [])) {
+      const name = c.name || "?", st = c.state || "ok", age = Math.floor(c.age_s || 0);
+      const txt = " " + name + " " + age + "s ";
+      const tw = measureText(f, txt);
+      const col = st === "late" ? COLORS.amber : (st === "dead" ? COLORS.red : COLORS.green);
+      if (st === "ok") {
+        strokeRect(cx, cy - 2, tw + 8, f.cellH + 4, 2, col);
+        drawText(f, cx + 4, cy, txt, col);
+      } else {
+        fillRect(cx, cy - 2, tw + 8, f.cellH + 4, col);
+        drawText(f, cx + 4, cy, txt, COLORS.black);
+      }
+      cx += tw + 20;
+    }
+    if (rctx.linkDown) {
+      const ltxt = " LINK LOST ";
+      const tw = measureText(f, ltxt);
+      fillRect(cx, cy - 2, tw + 8, f.cellH + 4, COLORS.red);
+      drawText(f, cx + 4, cy, ltxt, COLORS.black);
+    }
+    drawAligned(f, r.x, cy, r.w - 16, "right", w.right || "mfd", COLORS.gray);
+  }
+
+  function drawAnnunciator(w) {
+    const r = gridRect(w);
+    const pad = 6;
+    const bx = r.x + pad, by = r.y + pad, bw = r.w - pad * 2, bh = r.h - pad * 2;
+    const stale = isWidgetStale(w);
+    if (w.flash && !rctx.flashOn) return;
+    const text = w.text || "", text2 = w.text2 || "";
+    const isOn = w.state === "on";
+    const cname = w.color || "dim";
+    const col = stale ? COLORS.gray : colorFromName(cname);
+    const filled = !stale && isOn && (cname === "amber" || cname === "red");
+    const f1 = nearestFace(32), f2 = nearestFace(40);
+    if (filled) {
+      fillRect(bx, by, bw, bh, col);
+      drawAligned(f1, bx, by + 12, bw, "center", text, COLORS.black);
+      if (text2) drawAligned(f2, bx, by + bh - f2.cellH - 10, bw, "center", text2, COLORS.black);
+    } else {
+      strokeRect(bx, by, bw, bh, 2, isOn ? col : COLORS.dim);
+      if (isOn && !stale) fillRect(bx, by, bw, 6, col);
+      drawAligned(f1, bx, by + 14, bw, "center", text, isOn ? COLORS.cyan : COLORS.gray);
+      if (text2) drawAligned(f2, bx, by + bh - f2.cellH - 10, bw, "center", text2, isOn ? col : COLORS.gray);
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawValue(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    if (w.frame) drawFrameAndTitle(r, w.title || null, COLORS.gray);
+    const val = w.value != null ? w.value : "--", unit = w.unit || "", sub = w.sub || "";
+    const trend = w.trend || "";
+    const vcol = stale ? COLORS.gray : colorFromName(w.color || "white");
+    const scol = stale ? COLORS.gray : colorFromName(w.sub_color || "cyan");
+    const px = fontSizeFromName(w.size || "value");
+    const fv = nearestFace(px), fu = nearestFace(px >= 88 ? 40 : 32), fs = nearestFace(32);
+    const vw = measureText(fv, val);
+    const uw = unit ? measureText(fu, unit) + 6 : 0;
+    const twTri = (trend === "up" || trend === "down") ? 34 : 0;
+    const startX = r.x + Math.floor((r.w - (vw + uw + twTri)) / 2);
+    const topPad = w.title ? 36 : 12;
+    const botPad = sub ? (fs.cellH + 18) : 12;
+    const vy = r.y + topPad + Math.floor(((r.h - topPad - botPad) - fv.cellH) / 2);
+    drawText(fv, startX, vy, val, vcol);
+    if (unit) drawText(fu, startX + vw + 6, vy + fv.cellH - fu.cellH - 6, unit, COLORS.gray);
+    if (twTri > 0) {
+      const tx = startX + vw + uw + 10, cy = vy + Math.floor(fv.cellH / 2);
+      if (trend === "up") fillTriangle(tx + 10, cy - 12, tx, cy + 10, tx + 20, cy + 10, vcol);
+      else fillTriangle(tx, cy - 10, tx + 20, cy - 10, tx + 10, cy + 12, vcol);
+    }
+    if (sub) drawAligned(fs, r.x + 12, r.y + r.h - fs.cellH - 14, r.w - 24, "center", sub, scol);
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawBar(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    const fl = nearestFace(32), ff = nearestFace(28);
+    const vmin = Number(w.min != null ? w.min : 0);
+    let vmax = Number(w.max != null ? w.max : 100);
+    if (vmax <= vmin) vmax = vmin + 1;
+    const val = Number(w.value != null ? w.value : vmin);
+    const labelW = 220, valW = 130;
+    const tx = r.x + 16 + labelW, tw = r.w - 32 - labelW - valW, ty = r.y + 18, th = 22;
+    drawText(fl, r.x + 16, r.y + Math.floor((r.h - fl.cellH) / 2) - 4, w.text || "", COLORS.cyan);
+    drawAligned(fl, r.x + r.w - valW - 16, r.y + Math.floor((r.h - fl.cellH) / 2) - 4, valW, "right",
+                w.value_text || "", stale ? COLORS.gray : COLORS.white);
+    fillRect(tx, ty, tw, th, COLORS.dim);
+    strokeRect(tx, ty, tw, th, 1, COLORS.gray);
+    const frac = Math.max(0, Math.min(1, (val - vmin) / (vmax - vmin)));
+    const fw = Math.round(frac * (tw - 2));
+    const fcol = stale ? COLORS.gray : colorFromName(w.fill || "white");
+    if (fw > 0) fillRect(tx + 1, ty + 1, fw, th - 2, fcol);
+    for (const b of (w.bands || [])) {
+      const bf = Math.max(0, Math.min(1, (Number(b.from != null ? b.from : vmin) - vmin) / (vmax - vmin)));
+      const bt = Math.max(0, Math.min(1, (Number(b.to != null ? b.to : vmax) - vmin) / (vmax - vmin)));
+      const x0 = tx + Math.round(bf * tw), x1 = tx + Math.round(bt * tw);
+      fillRect(x0, ty + th + 4, x1 - x0, 5, colorFromName(b.color || "gray"));
+    }
+    for (const tk of (w.ticks || [])) {
+      const tf = (Number(tk.at != null ? tk.at : vmin) - vmin) / (vmax - vmin);
+      const x = tx + Math.round(tf * tw);
+      vline(x, ty - 4, th + 14, COLORS.gray);
+      if (tk.label) drawText(ff, x - Math.floor(measureText(ff, tk.label) / 2), ty + th + 12, tk.label, COLORS.gray);
+    }
+    if (w.bug && typeof w.bug === "object") {
+      const bf = (Number(w.bug.at != null ? w.bug.at : vmin) - vmin) / (vmax - vmin);
+      if (bf >= 0 && bf <= 1) {
+        const bx = tx + Math.round(bf * tw);
+        fillTriangle(bx, ty - 2, bx - 9, ty - 14, bx + 9, ty - 14, colorFromName(w.bug.color || "magenta"));
+      }
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawSparkline(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    if (w.frame !== false) drawFrameAndTitle(r, w.title || null, COLORS.gray);
+    const ff = nearestFace(28);
+    const px0 = r.x + 110, py0 = r.y + 48, pw = r.w - 140, ph = r.h - 92;
+    if (pw <= 10 || ph <= 10) return;
+    const yobj = w.y || {};
+    const ymin = Number(yobj.min != null ? yobj.min : 0);
+    let ymax = Number(yobj.max != null ? yobj.max : 100);
+    if (ymax <= ymin) ymax = ymin + 1;
+    hline(px0, py0, pw, COLORS.dim);
+    hline(px0, py0 + Math.floor(ph / 2), pw, COLORS.dim);
+    hline(px0, py0 + ph, pw, COLORS.gray);
+    vline(px0, py0, ph, COLORS.gray);
+    if (w.show_minmax !== false) {
+      drawAligned(ff, r.x + 12, py0 - Math.floor(ff.cellH / 2), 90, "right", ymax.toFixed(1), COLORS.gray);
+      drawAligned(ff, r.x + 12, py0 + ph - Math.floor(ff.cellH / 2), 90, "right", ymin.toFixed(1), COLORS.gray);
+    }
+    for (const ln of (w.lines || [])) {
+      const ly = Number(ln.y != null ? ln.y : ymin);
+      if (ly < ymin || ly > ymax) continue;
+      const ypix = py0 + ph - Math.round(((ly - ymin) / (ymax - ymin)) * ph);
+      const lc = colorFromName(ln.color || "magenta");
+      if (ln.dash !== false) {
+        dashedHline(px0, ypix, pw, 10, 8, lc);
+        dashedHline(px0, ypix + 1, pw, 10, 8, lc);
+      } else {
+        hline(px0, ypix, pw, lc);
+      }
+      if (ln.label) drawText(ff, px0 + 8, ypix - ff.cellH - 2, ln.label, lc);
+    }
+    const vals = w.series && Array.isArray(w.series.v) ? w.series.v : [];
+    const scol = stale ? COLORS.gray : colorFromName(w.color || "white");
+    if (vals.length > 1) {
+      let prev = null;
+      for (let i = 0; i < vals.length; i++) {
+        if (typeof vals[i] !== "number") { prev = null; continue; }
+        const v = Math.max(ymin, Math.min(ymax, vals[i]));
+        const x = px0 + Math.round((i / (vals.length - 1)) * pw);
+        const y = py0 + ph - Math.round(((v - ymin) / (ymax - ymin)) * ph);
+        if (prev) drawLine(prev[0], prev[1], x, y, 2, scol);
+        prev = [x, y];
+      }
+    }
+    const alabels = w.axis && Array.isArray(w.axis.labels) ? w.axis.labels : [];
+    if (alabels.length > 1) {
+      for (let i = 0; i < alabels.length; i++) {
+        if (typeof alabels[i] !== "string") continue;
+        const x = px0 + Math.round((i / (alabels.length - 1)) * pw);
+        vline(x, py0 + ph, 6, COLORS.gray);
+        const tw = measureText(ff, alabels[i]);
+        let lx = x - Math.floor(tw / 2);
+        if (i === 0) lx = px0;
+        if (i === alabels.length - 1) lx = px0 + pw - tw;
+        drawText(ff, lx, py0 + ph + 8, alabels[i], COLORS.gray);
+      }
+    }
+    if (w.last && w.last.text) {
+      const lc = stale ? COLORS.gray : colorFromName(w.last.color || "white");
+      drawAligned(ff, r.x + 16, r.y + 12, r.w - 32, "right", w.last.text, lc);
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawLabel(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    const f = nearestFace(fontSizeFromName(w.size || "label"));
+    const col = stale ? COLORS.gray : colorFromName(w.color || "white");
+    drawAligned(f, r.x + 12, r.y + Math.floor((r.h - f.cellH) / 2), r.w - 24, w.align || "left", w.text || "", col);
+  }
+
+  function drawTable(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    if (w.frame !== false) drawFrameAndTitle(r, w.title || null, COLORS.gray);
+    const fh = nearestFace(28), fr = nearestFace(32);
+    const rowH = Number(w.row_h != null ? w.row_h : 46);
+    const cols = Array.isArray(w.columns) ? w.columns.slice(0, 8) : [];
+    if (!cols.length) return;
+    const x0 = r.x + 20;
+    let y = r.y + 42;
+    const colX = [], colW = [];
+    let cx = x0;
+    for (let i = 0; i < cols.length; i++) {
+      const c = cols[i];
+      const cw = Number(c.chars != null ? c.chars : 10) * fr.adv + 16;
+      colX.push(cx); colW.push(cw);
+      drawAligned(fh, cx, y, cw, c.align || "left", c.title || "", COLORS.cyan);
+      cx += cw + 12;
+    }
+    y += fh.cellH + 6;
+    hline(x0, y, r.w - 40, COLORS.dim);
+    y += 8;
+    for (const row of (w.rows || [])) {
+      if (y + fr.cellH > r.y + r.h - 10) break;
+      const cells = row && row.cells;
+      if (!cells) continue;
+      for (let ci = 0; ci < cols.length; ci++) {
+        const c = cols[ci];
+        const cell = cells[c.key];
+        if (!cell) continue;
+        const cc = stale ? COLORS.gray : colorFromName(cell.c || "white");
+        drawAligned(fr, colX[ci], y, colW[ci], c.align || "left", cell.t || "", cc);
+      }
+      y += rowH;
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawBanner(w) {
+    const r = gridRect(w);
+    if (w.flash && !rctx.flashOn) return;
+    const bg = w.severity === "warning" ? COLORS.red : (w.severity === "advisory" ? COLORS.cyan : COLORS.amber);
+    fillRect(r.x + 8, r.y + 4, r.w - 16, r.h - 8, bg);
+    const f1 = nearestFace(40), f2 = nearestFace(32);
+    drawAligned(f1, r.x + 16, r.y + 12, r.w - 32, "center", w.text || "ALERT", COLORS.black);
+    if (w.detail) drawAligned(f2, r.x + 16, r.y + r.h - f2.cellH - 12, r.w - 32, "center", w.detail, COLORS.black);
+  }
+
+  function hgFrac(v, vmin, vmax) {
+    return Math.max(0, Math.min(1, (v - vmin) / (vmax - vmin)));
+  }
+
+  function drawTileRhGauge(r, g, stale) {
+    const pad = 3;
+    const fx = r.x + pad, fw = r.w - pad * 2, fy = r.y + pad, fh = r.h - pad * 2;
+    const borderR = fx + fw - 1, borderB = fy + fh - 1;
+    const legR = borderR - 3, legW = 6, legL = legR - legW + 1;
+    const barR = legL - 3, barW = 12, barL = barR - barW + 1;
+    const gb = borderB - 21, gt = gb - 94, gh = gb - gt;
+    const vmin = Number(g.min != null ? g.min : 0);
+    let vmax = Number(g.max != null ? g.max : 80);
+    if (vmax <= vmin) vmax = vmin + 1;
+    const track = rgbStr(48, 52, 56), tickc = rgbStr(190, 196, 200);
+    fillRect(barL, gt, barW, gh + 1, track);
+    if (!stale && typeof g.value === "number") {
+      const top = gb - Math.round(hgFrac(g.value, vmin, vmax) * gh);
+      if (top < gb) fillRect(barL + 1, top, barW - 2, gb - top, COLORS.green);
+    }
+    const bands = [[0,20,0],[20,30,1],[30,50,2],[50,60,1],[60,80,0]];
+    for (let i = 0; i < bands.length; i++) {
+      const a = bands[i][0], b = bands[i][1], ci = bands[i][2];
+      if (b <= vmin || a >= vmax) continue;
+      const yTop = gb - Math.round(hgFrac(b, vmin, vmax) * gh);
+      const yBot = gb - Math.round(hgFrac(a, vmin, vmax) * gh);
+      const c = ci === 0 ? COLORS.red : (ci === 1 ? COLORS.amber : COLORS.green);
+      if (yBot > yTop) fillRect(legL, yTop, legW, yBot - yTop, c);
+    }
+    for (const tk of [30, 50]) {
+      if (tk <= vmin || tk >= vmax) continue;
+      const y = gb - Math.round(hgFrac(tk, vmin, vmax) * gh);
+      hline(barL, y, legR - barL + 1, tickc);
+    }
+    if (typeof g.bug === "number") {
+      const y = gb - Math.round(hgFrac(g.bug, vmin, vmax) * gh);
+      const tip = barL - 3, base = tip - 11;
+      fillTriangle(tip, y, base, y - 7, base, y + 7, stale ? COLORS.gray : COLORS.magenta);
+    }
+  }
+
+  function drawTile(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    const pad = 3;
+    const fx = r.x + pad, fy = r.y + pad, fw = r.w - pad * 2, fh = r.h - pad * 2;
+    if (fw <= 8 || fh <= 8) return;
+    strokeRect(fx, fy, fw, fh, 1, stale ? COLORS.amber : colorFromName(w.border || "dim"));
+    const fl = nearestFace(16);
+    drawText(fl, fx + 8, fy + 5, w.label || "", COLORS.cyan);
+    if (w.sub) {
+      drawAligned(fl, fx + 8, fy + 5, fw - 16, "right", w.sub, stale ? COLORS.gray : colorFromName(w.sub_color || "gray"));
+    }
+    const valPx = fh >= 150 ? 32 : (fh >= 105 ? 28 : 24);
+    const fv = nearestFace(valPx), fu = nearestFace(16);
+    const vc = stale ? COLORS.gray : colorFromName(w.color || "white");
+    const vy = fy + 5 + fl.cellH + 2, vx = fx + 8;
+    const adv = drawText(fv, vx, vy, w.val != null ? w.val : "--", vc);
+    if (w.unit) drawText(fu, vx + adv + 3, vy + fv.cellH - fu.cellH - 3, w.unit, COLORS.gray);
+    if (w.val2) {
+      const fv2 = nearestFace(fh >= 140 ? 24 : 20);
+      drawAligned(fv2, fx + 8, vy + Math.floor((fv.cellH - fv2.cellH) / 2), fw - 16, "right",
+                  w.val2, stale ? COLORS.gray : colorFromName(w.color2 || "cyan"));
+    }
+    const hasHg = w.rh_gauge && typeof w.rh_gauge === "object";
+    const pts = Array.isArray(w.points) ? w.points : [];
+    if (pts.length >= 2) {
+      const gx = fx + 6, gy = vy + fv.cellH + 4;
+      let gw = fw - 12;
+      if (hasHg) {
+        const borderR = fx + fw - 1;
+        const triLeft = borderR - 3 - 6 - 2 - 12 - 3 - 11;
+        gw = Math.min(gw, (triLeft - 6) - gx);
+      }
+      const gh = (fy + fh - 6) - gy;
+      if (gw >= 20 && gh >= 14) {
+        hline(gx, gy + gh, gw, COLORS.dim);
+        let vmin = Infinity, vmax = -Infinity;
+        for (const p of pts) if (typeof p === "number") { vmin = Math.min(vmin, p); vmax = Math.max(vmax, p); }
+        if (vmin <= vmax) {
+          let span = vmax - vmin;
+          if (span < 0.5) { vmin -= 0.5; vmax += 0.5; span = vmax - vmin; }
+          const sc = stale ? COLORS.gray : colorFromName(w.spark_color || "amber");
+          let prev = null;
+          for (let i = 0; i < pts.length; i++) {
+            if (typeof pts[i] !== "number") { prev = null; continue; }
+            const px = gx + Math.floor(i * (gw - 1) / (pts.length - 1));
+            const norm = Math.max(0, Math.min(1, (pts[i] - vmin) / span));
+            const py = gy + gh - 1 - Math.floor(norm * (gh - 2));
+            if (prev) drawLine(prev[0], prev[1], px, py, 2, sc);
+            prev = [px, py];
+          }
+        }
+      }
+    }
+    if (hasHg) drawTileRhGauge(r, w.rh_gauge, stale);
+  }
+
+  function drawBarchart(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    drawFrameAndTitle(r, w.title || "", stale ? COLORS.amber : COLORS.gray);
+    const bars = Array.isArray(w.bars) ? w.bars : [];
+    if (!bars.length) {
+      const f = nearestFace(24);
+      drawAligned(f, r.x + 16, r.y + Math.floor((r.h - f.cellH) / 2), r.w - 32, "center", "NO DATA", COLORS.gray);
+      return;
+    }
+    const fl = nearestFace(16);
+    const gx = r.x + 56, gy = r.y + 54, gw = r.w - 76, gh = r.h - 94;
+    if (gw < 40 || gh < 30) return;
+    let maxV = Number(w.max != null ? w.max : 0);
+    for (const b of bars) maxV = Math.max(maxV, Number(b.v != null ? b.v : 0));
+    if (maxV < 1) maxV = 1;
+    const unit = w.unit || "";
+    for (let t = 0; t <= 2; t++) {
+      const ty = gy + gh - Math.floor(gh * t / 2);
+      dashedHline(gx, ty, gw, 4, 6, COLORS.dim);
+      drawAligned(fl, r.x + 10, ty - Math.floor(fl.cellH / 2), 42, "right", (maxV * t / 2).toFixed(0) + unit, COLORS.gray);
+    }
+    hline(gx, gy + gh, gw, COLORS.gray);
+    const slotW = Math.floor(gw / bars.length);
+    const barW = Math.max(4, Math.min(64, slotW > 16 ? Math.floor(slotW * 60 / 100) : slotW - 2));
+    for (let i = 0; i < bars.length; i++) {
+      const b = bars[i], v = Number(b.v != null ? b.v : 0);
+      const bc = stale ? COLORS.gray : colorFromName(b.c || "cyan");
+      const sx = gx + i * slotW, bx = sx + Math.floor((slotW - barW) / 2);
+      let bh = Math.floor((v / maxV) * (gh - 4));
+      if (bh < 2 && v > 0.01) bh = 2;
+      bh = Math.min(bh, gh);
+      if (bh > 0) fillRect(bx, gy + gh - bh, barW, bh, bc);
+      if (v > 0.05 && slotW >= 36) {
+        drawAligned(fl, sx, gy + gh - bh - fl.cellH - 2, slotW, "center", v.toFixed(1), COLORS.white);
+      }
+      if (b.label && (slotW >= 48 || i % 2 === 0)) {
+        drawAligned(fl, sx, gy + gh + 6, slotW, "center", b.label, COLORS.gray);
+      }
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawForecast(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    drawFrameAndTitle(r, w.title || "WEATHER", stale ? COLORS.amber : COLORS.gray);
+    const days = Array.isArray(w.days) ? w.days.slice(0, 7) : [];
+    if (!days.length) {
+      const f = nearestFace(24);
+      drawAligned(f, r.x + 16, r.y + Math.floor((r.h - f.cellH) / 2), r.w - 32, "center", "FORECAST UNAVAILABLE", COLORS.gray);
+      return;
+    }
+    const ix = r.x + 12, iy = r.y + 40, iw = r.w - 24, ih = r.h - 52;
+    const colW = Math.floor(iw / days.length);
+    const fDay = nearestFace(20), fHi = nearestFace(32), fLo = nearestFace(20), fCond = nearestFace(16);
+    for (let i = 0; i < days.length; i++) {
+      const d = days[i], cx = ix + i * colW;
+      if (i > 0) vline(cx, iy + 4, ih - 8, COLORS.dim);
+      const cc = stale ? COLORS.gray : colorFromName(d.c || "white");
+      drawAligned(fDay, cx, iy + 4, colW, "center", d.day || "", COLORS.cyan);
+      drawAligned(fCond, cx, iy + 32, colW, "center", d.cond || "", cc);
+      drawAligned(fHi, cx, iy + 62, colW, "center", d.hi || "--", stale ? COLORS.gray : COLORS.white);
+      drawAligned(fLo, cx, iy + 104, colW, "center", d.lo || "", COLORS.gray);
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  function drawMotiongrid(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    const pad = 3;
+    const fx = r.x + pad, fy = r.y + pad, fw = r.w - pad * 2, fh = r.h - pad * 2;
+    strokeRect(fx, fy, fw, fh, 1, COLORS.dim);
+    const fl = nearestFace(16);
+    drawText(fl, fx + 8, fy + 5, w.title || "MOTION", COLORS.cyan);
+    const items = Array.isArray(w.items) ? w.items : [];
+    if (!items.length) return;
+    const active = items.filter(it => it.state === "motion").length;
+    drawAligned(fl, fx + 8, fy + 5, fw - 16, "right", active + "/" + items.length, active ? COLORS.amber : COLORS.gray);
+    const cols = Math.max(1, Number(w.cols != null ? w.cols : 3));
+    const rows = Math.ceil(items.length / cols);
+    const gx0 = fx + 4, gy0 = fy + 5 + fl.cellH + 5, gx1 = fx + fw - 4, gy1 = fy + fh - 6;
+    const gap = 3;
+    const cw = Math.floor((gx1 - gx0 - gap * (cols - 1)) / cols);
+    const ch = Math.floor((gy1 - gy0 - gap * (rows - 1)) / rows);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      const bx = gx0 + (i % cols) * (cw + gap);
+      const by = gy0 + Math.floor(i / cols) * (ch + gap);
+      const on = it.state === "motion";
+      const unk = it.state !== "clear" && !on;
+      if (on && !stale) fillRect(bx, by, cw, ch, COLORS.amber);
+      else strokeRect(bx, by, cw, ch, 1, unk ? COLORS.gray : COLORS.dim);
+      const lines = Array.isArray(it.lines) ? it.lines : [];
+      const ty = by + Math.floor((ch - lines.length * fl.cellH) / 2);
+      const tc = on && !stale ? COLORS.black : (unk ? COLORS.gray : rgbStr(120, 120, 120));
+      for (let k = 0; k < lines.length; k++) {
+        drawAligned(fl, bx + 2, ty + k * fl.cellH, cw - 4, "center", lines[k], tc);
+      }
+    }
+    if (stale) drawStaleTag(r);
+  }
+
+  let videoStatusNote = "";
+
+  function drawVideoPlaceholder(w) {
+    const r = gridRect(w);
+    const status = w.status || "connecting";
+    const border = status === "live" ? COLORS.green : (status === "unavailable" ? COLORS.amber : COLORS.cyan);
+    strokeRect(r.x + 2, r.y + 2, r.w - 4, r.h - 4, 2, border);
+    fillRect(r.x + 4, r.y + 4, r.w - 8, r.h - 8, COLORS.black);
+    const f1 = nearestFace(32), f2 = nearestFace(24);
+    drawAligned(f1, r.x + 16, r.y + Math.floor(r.h / 2) - f1.cellH - 4, r.w - 32, "center", w.title || "CAMERA", COLORS.cyan);
+    const sub = videoStatusNote || w.message || (status === "unavailable" ? "STREAM NOT CONFIGURED" : "CONNECTING TO STREAM...");
+    drawAligned(f2, r.x + 16, r.y + Math.floor(r.h / 2) + 8, r.w - 32, "center", sub,
+                (status === "unavailable" || videoStatusNote) ? COLORS.amber : COLORS.gray);
+  }
+
+  function trChipW(f, label) { return measureText(f, label) + 16; }
+  function trChip(f, x, y, h, label, col) {
+    const w = trChipW(f, label);
+    fillRect(x, y, w, h, scaleColor(col, 6));
+    strokeRect(x, y, w, h, 2, col);
+    drawText(f, x + 8, y + Math.floor((h - f.cellH) / 2), label, col);
+  }
+  function trChips(f, x, y, h, maxX, who) {
+    for (const c of (who || [])) {
+      if (!c.label) continue;
+      const w = trChipW(f, c.label);
+      if (x + w > maxX) break;
+      trChip(f, x, y, h, c.label, cgColor(c, "color", COLORS.white));
+      x += w + 6;
+    }
+    return x;
+  }
+
+  function drawCalgrid(w) {
+    const CYAN = rgbStr(0,220,230), DIMC = rgbStr(0,90,100), GRID = rgbStr(0,48,56);
+    const HOUR = rgbStr(0,110,120), WHITE = rgbStr(230,230,230), AMBER = rgbStr(255,190,40);
+    const FOOT = rgbStr(0,160,120), RED = rgbStr(255,60,60);
+    const f16 = nearestFace(16), f20 = nearestFace(20), f24 = nearestFace(24), f28 = nearestFace(28), f32 = nearestFace(32);
+    const week = w.mode === "week";
+    const startMin = Number(w.start_min != null ? w.start_min : 240);
+    const endMin = Number(w.end_min != null ? w.end_min : 1380);
+    const span = endMin - startMin;
+    if (span <= 0) return;
+    const gutter = 92, right = W - 16, top = week ? 150 : 118, bottom = H - 52;
+
+    fillRect(0, 62, W, 2, CYAN);
+    drawText(f28, 24, 13, w.title || "CALENDAR", CYAN);
+    cgCenter(f28, 0, W, 15, clockStr(true), CYAN);
+    const pl = w.page_label || "";
+    drawText(f28, W - 24 - measureText(f28, pl), 13, pl, WHITE);
+
+    const cols = Array.isArray(w.columns) ? w.columns.slice(0, 8) : [];
+    const n = cols.length;
+    if (!n) return;
+    const colW = (W - gutter - 16) / n;
+
+    for (let i = 0; i < n; i++) {
+      const c = cols[i];
+      const x0 = gutter + Math.floor(i * colW), x1 = gutter + Math.floor((i + 1) * colW);
+      if (!week) {
+        const cc = cgColor(c, "color", CYAN);
+        strokeRect(x0 + 4, 72, (x1 - 4) - (x0 + 4), 40, 2, cc);
+        cgCenter(f20, x0, x1, 80, c.label || "", cc);
+        fillRect(x0, top, 1, bottom - top, DIMC);
+      } else {
+        cgCenter(f20, x0, x1, 76, c.label || "", c.today ? AMBER : CYAN);
+        if (c.today) fillRect(x0 + 1, top, (x1 - x0) - 1, bottom - top, rgbStr(0, 14, 18));
+        fillRect(x0, 72, 1, bottom - 72, DIMC);
+      }
+    }
+    fillRect(gutter + Math.floor(n * colW), week ? 72 : top, 1, bottom - (week ? 72 : top), DIMC);
+
+    if (week) {
+      drawText(f16, 18, 120, "ALL DAY", CYAN);
+      fillRect(gutter, 146, right - gutter, 1, HOUR);
+      for (const a of (w.allday || [])) {
+        const col = Number(a.col || 0), slot = Number(a.slot || 0);
+        if (col < 0 || col >= n) continue;
+        const x0 = gutter + Math.floor(col * colW), x1 = gutter + Math.floor((col + 1) * colW);
+        const cc = cgColor(a, "color", CYAN);
+        const yy = 112 + slot * 16;
+        if (yy + 14 > 146) continue;
+        fillRect(x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, scaleColor(cc, 5));
+        strokeRect(x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, 1, cc);
+        drawText(f16, x0 + 8, yy - 2, cgFit(f16, a.title || "", (x1 - 6) - (x0 + 8) - 2), cc);
+      }
+    }
+
+    for (let m = startMin; m <= endMin; m += 15) {
+      const y = top + Math.round(((m - startMin) / span) * (bottom - top));
+      if (m % 60 === 0) {
+        fillRect(gutter, y, right - gutter, 1, HOUR);
+        drawText(f16, 16, y - 9, String(Math.floor(m / 60)).padStart(2, "0") + ":00", CYAN);
+      } else {
+        fillRect(gutter, y, right - gutter, 1, GRID);
+      }
+    }
+
+    const ladder = [f32, f28, f24, f20, f16];
+    const lhs = [38, 33, 29, 24, 17];
+    for (const e of (w.events || [])) {
+      const col = Number(e.col || 0);
+      if (col < 0 || col >= n) continue;
+      const s = Math.max(startMin, Number(e.start_min != null ? e.start_min : startMin));
+      const en = Math.min(endMin, Number(e.end_min != null ? e.end_min : s + 30));
+      if (en <= startMin || s >= endMin) continue;
+      const cx0 = gutter + Math.floor(col * colW), cx1 = gutter + Math.floor((col + 1) * colW);
+      const x0 = cx0 + Math.floor(Number(e.x0 != null ? e.x0 : 0) * (cx1 - cx0));
+      const x1 = cx0 + Math.floor(Number(e.x1 != null ? e.x1 : 1) * (cx1 - cx0));
+      const y0 = top + Math.round(((s - startMin) / span) * (bottom - top));
+      const y1 = Math.max(y0 + 8, top + Math.round(((en - startMin) / span) * (bottom - top)));
+      const cc = cgColor(e, "color", CYAN);
+      const bx0 = x0 + 3, bx1 = x1 - 3, by0 = y0 + 1, by1 = y1 - 1;
+      if (bx1 - bx0 < 3 || by1 - by0 < 2) continue;
+      fillRect(bx0, by0, bx1 - bx0, by1 - by0, scaleColor(cc, 5));
+      strokeRect(bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
+
+      const who = Array.isArray(e.who) ? e.who : [];
+      const maxW = (x1 - 6) - (x0 + 6);
+      const availH = (by1 - 2) - (y0 + 2);
+      const title = e.title || "", tl = e.time || "";
+      let idx = week ? 2 : 0;
+      let lines = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
+        lines = trWrap(ladder[idx], title, maxW, 6);
+        const need = lines.length * lhs[idx] + (who.length ? 22 : 0) + (tl && !week ? lhs[idx] : 0);
+        const slack = (week && ladder[idx] === f20) ? 8 : 3;
+        if (need <= availH + slack || attempt === 3 || (week && ladder[idx] === f20)) break;
+        if (idx < ladder.length - 1) idx++;
+      }
+      const fe = ladder[idx], lh = lhs[idx];
+      let yy = y0 + 2;
+      if (lines.length === 1 && yy + fe.cellH > by1 + 1) {
+        yy = Math.max(y0 - 4, by0 + Math.floor(((by1 - by0) - fe.cellH) / 2) + 1);
+      }
+      for (let li = 0; li < lines.length; li++) {
+        if (yy + fe.cellH > by1 + 3 && li > 0) break;
+        drawText(fe, x0 + 6, yy - 1, lines[li], cc);
+        yy += lh;
+      }
+      if (who.length) {
+        let cx = x0 + 6, chy = yy + 1;
+        for (const c of who) {
+          const cw = trChipW(f16, c.label || "");
+          if (cx + cw > x1 - 5 && cx > x0 + 6) { cx = x0 + 6; chy += 23; }
+          if (chy + 20 > by1 + 2) break;
+          trChip(f16, cx, chy, 20, c.label || "", cgColor(c, "color", WHITE));
+          cx += cw + 5;
+        }
+        yy = chy + 22;
+      }
+      if (tl && yy + fe.cellH < y1 + 2) {
+        drawText(fe, x0 + 6, yy - 1, cgFit(fe, tl, maxW), WHITE);
+      }
+    }
+
+    for (let i = 0; i < n; i++) {
+      const c = cols[i];
+      const x0 = gutter + Math.floor(i * colW), x1 = gutter + Math.floor((i + 1) * colW);
+      if (c.empty) cgCenter(f16, x0, x1, top + 16, "NO EVENTS TODAY", DIMC);
+      if (c.allday_note) cgCenter(f16, x0, x1, top + 4, cgFit(f16, c.allday_note, (x1 - x0) - 16), cgColor(c, "color", CYAN));
+    }
+
+    const d = syncedLocalDate();
+    const nowMin = d.getUTCHours() * 60 + d.getUTCMinutes();
+    const dstr = d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0") + "-" + String(d.getUTCDate()).padStart(2, "0");
+    const sameDay = !w.today_date || w.today_date === dstr;
+    if (sameDay && nowMin >= startMin && nowMin <= endMin) {
+      const y = top + Math.round(((nowMin - startMin) / span) * (bottom - top));
+      const nlCol = Number(w.now_col != null ? w.now_col : -1);
+      const lx = (nlCol >= 0 && nlCol < n) ? gutter + Math.floor(nlCol * colW) : gutter;
+      const rx = (nlCol >= 0 && nlCol < n) ? gutter + Math.floor((nlCol + 1) * colW) : right;
+      fillRect(lx, y - 1, rx - lx, 2, RED);
+      fillTriangle(lx - 8, y - 6, lx, y, lx - 8, y + 6, RED);
+    }
+
+    if (isWidgetStale(w)) {
+      const tag = "STALE", tw = measureText(f20, tag);
+      fillRect(W - 24 - tw - 12 - 110, 16, tw + 12, f20.cellH, AMBER);
+      drawText(f20, W - 24 - tw - 6 - 110, 16, tag, COLORS.black);
+    }
+
+    fillRect(0, H - 40, W, 1, DIMC);
+    drawText(f16, 24, H - 31, w.footer || "", FOOT);
+    let lx = Number(w.legend_x != null ? w.legend_x : 620);
+    for (const l of (w.legend || [])) {
+      const cc = cgColor(l, "color", CYAN), nm = l.label || "";
+      fillRect(lx, H - 32, 14, 14, cc);
+      drawText(f16, lx + 20, H - 34, nm, cc);
+      lx += 22 + measureText(f16, nm) + 18;
+    }
+    if (w.footer_right) {
+      const fc = cgColor(w, "footer_right_color", FOOT);
+      drawText(f16, W - 24 - measureText(f16, w.footer_right), H - 31, w.footer_right, fc);
+    }
+  }
+
+  function drawTrello(w) {
+    const CYAN = rgbStr(0,220,230), DIMC = rgbStr(0,90,100), WHITE = rgbStr(230,230,230);
+    const AMBER = rgbStr(255,190,40), FOOT = rgbStr(0,160,120), CARDBG = rgbStr(4,12,14);
+    const f16 = nearestFace(16), f20 = nearestFace(20), f28 = nearestFace(28);
+
+    fillRect(0, 62, W, 2, CYAN);
+    drawText(f28, 24, 13, w.title || "TRELLO", CYAN);
+    cgCenter(f28, 0, W, 15, clockStr(true), CYAN);
+    const pl = w.page_label || "";
+    drawText(f28, W - 24 - measureText(f28, pl), 13, pl, WHITE);
+
+    if (w.mode === "board") {
+      const lanes = Array.isArray(w.lanes) ? w.lanes.slice(0, 6) : [];
+      if (lanes.length) {
+        const gap = 14, left = 24, top = 84, bottom = H - 56;
+        const colW = (W - left * 2 - gap * (lanes.length - 1)) / lanes.length;
+        for (let i = 0; i < lanes.length; i++) {
+          const ln = lanes[i];
+          const x0 = left + Math.floor(i * (colW + gap)), x1 = x0 + Math.floor(colW);
+          const col = cgColor(ln, "color", CYAN);
+          fillRect(x0, top, x1 - x0, 46, scaleColor(col, 7));
+          strokeRect(x0, top, x1 - x0, bottom - top, 2, col);
+          const cards = Array.isArray(ln.cards) ? ln.cards : [];
+          cgCenter(f20, x0, x1, top + 10, (ln.title || "") + "  " + cards.length, col);
+          let y = top + 60, shown = 0;
+          for (const c of cards) {
+            const lines = trWrap(f16, c.task || "", (x1 - 8) - (x0 + 16) - 4, 3);
+            if (!lines.length) lines.push("");
+            const hasWho = Array.isArray(c.who) && c.who.length > 0;
+            const due = c.due || "";
+            const cardH = 12 + lines.length * 22 + (hasWho ? 32 : 0) + (due ? 20 : 0) + 10;
+            if (y + cardH > bottom - 8) break;
+            fillRect(x0 + 8, y, (x1 - 8) - (x0 + 8), cardH, CARDBG);
+            strokeRect(x0 + 8, y, (x1 - 8) - (x0 + 8), cardH, 1, DIMC);
+            let yy = y + 8;
+            for (const l of lines) { drawText(f16, x0 + 16, yy, l, WHITE); yy += 22; }
+            if (hasWho) { yy += 4; trChips(f16, x0 + 16, yy, 24, x1 - 10, c.who); yy += 28; }
+            if (due) drawText(f16, x0 + 16, yy, "DUE " + due, AMBER);
+            y += cardH + 10;
+            shown++;
+          }
+          if (shown < cards.length) cgCenter(f16, x0, x1, bottom - 24, "+" + (cards.length - shown) + " MORE", DIMC);
+          if (!cards.length) cgCenter(f16, x0, x1, top + 70, "NO CARDS", DIMC);
+        }
+      }
+    } else {
+      const left = 48, right = W - 48, top = 92, bottom = H - 64;
+      strokeRect(left, top, right - left, bottom - top, 2, DIMC);
+      drawText(f20, left + 18, top + 12, w.subtitle || "", CYAN);
+      const cList = left + 18, cTask = left + 220, cWho = left + 1180, cDueR = right - 60;
+      let y = top + 58;
+      drawText(f20, cList, y, "LIST", DIMC);
+      drawText(f20, cTask, y, "TASK", DIMC);
+      drawText(f20, cWho, y, "ASSIGNED", DIMC);
+      drawText(f20, cDueR - measureText(f20, "DUE"), y, "DUE", DIMC);
+      y += 36;
+      fillRect(left + 12, y, right - left - 24, 1, DIMC);
+      y += 14;
+      const rows = Array.isArray(w.rows) ? w.rows : [];
+      let hidden = 0;
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        if (y + 32 > bottom - 6) { hidden = rows.length - i; break; }
+        drawText(f28, cList, y, r.list || "", cgColor(r, "list_color", CYAN));
+        drawText(f28, cTask, y, cgFit(f28, r.task || "", cWho - cTask - 24), WHITE);
+        if (!Array.isArray(r.who) || !r.who.length) drawText(f28, cWho, y, "--", DIMC);
+        else trChips(f20, cWho, y - 1, 32, cDueR - 90, r.who);
+        const due = r.due || "--";
+        drawText(f28, cDueR - measureText(f28, due), y, due, due !== "--" ? WHITE : DIMC);
+        y += 56;
+      }
+      if (hidden > 0) {
+        const m = "+" + hidden + " MORE";
+        drawText(f16, right - 18 - measureText(f16, m), bottom - 24, m, DIMC);
+      }
+      if (w.message) cgCenter(f28, left, right, top + 200, w.message, AMBER);
+    }
+
+    fillRect(0, H - 40, W, 1, DIMC);
+    drawText(f16, 24, H - 31, w.footer || "", FOOT);
+    if (w.footer_right) drawText(f16, W - 24 - measureText(f16, w.footer_right), H - 31, w.footer_right, FOOT);
+  }
+
+  function renderPage(pageMsg, alerts) {
+    fillRect(0, 0, W, H, COLORS.black);
+    if (!pageMsg) {
+      const f = nearestFace(32);
+      drawAligned(f, 0, Math.floor(H / 2 - f.cellH / 2), W, "center", "WAITING FOR DISPLAY DATA...", COLORS.cyan);
+      syncVideoOverlay(null);
+      return;
+    }
+    let videoWidget = null;
+    for (const w of (pageMsg.widgets || [])) {
+      switch (w.type) {
+        case "header":      drawHeader(w); break;
+        case "footer":      drawFooter(w); break;
+        case "annunciator": drawAnnunciator(w); break;
+        case "value":       drawValue(w); break;
+        case "bar":         drawBar(w); break;
+        case "sparkline":   drawSparkline(w); break;
+        case "label":       drawLabel(w); break;
+        case "table":       drawTable(w); break;
+        case "tile":        drawTile(w); break;
+        case "motiongrid":  drawMotiongrid(w); break;
+        case "barchart":    drawBarchart(w); break;
+        case "forecast":    drawForecast(w); break;
+        case "video":       drawVideoPlaceholder(w); if (!videoWidget) videoWidget = w; break;
+        case "calgrid":     drawCalgrid(w); break;
+        case "trello":      drawTrello(w); break;
+        case "frame":       drawFrameAndTitle(gridRect(w), w.title || null, colorFromName(w.color || "gray")); break;
+        case "divider": {
+          const dr = gridRect(w);
+          hline(dr.x, dr.y + Math.floor(dr.h / 2), dr.w, colorFromName(w.color || "gray"));
+          break;
+        }
+      }
+    }
+    if (Array.isArray(alerts)) {
+      for (let i = 0; i < Math.min(3, alerts.length); i++) drawBanner(alerts[i]);
+    }
+    syncVideoOverlay(videoWidget);
+  }
+
+  let activeStreamUrl = null;
+  let videoCheckTimer = null;
+  function clearVideoTimer() {
+    if (videoCheckTimer) { clearTimeout(videoCheckTimer); videoCheckTimer = null; }
+  }
+  function stopVideo() {
+    clearVideoTimer();
+    if (activeStreamUrl !== null) {
+      activeStreamUrl = null;
+      videoEl.classList.remove("live");
+      videoEl.pause();
+      videoEl.removeAttribute("src");
+      videoEl.load();
+    }
+  }
+  function currentVideoCodec() {
+    const page = pageCache[shownId];
+    const vw = page && (page.widgets || []).find(w => w.type === "video");
+    return vw && vw.codec ? String(vw.codec).toUpperCase() : "";
+  }
+  function checkVideoFrames() {
+    if (videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      clearVideoTimer();
+      videoStatusNote = "";
+      videoEl.classList.add("live");
+    }
+  }
+  function syncVideoOverlay(w) {
+    if (!w || !w.stream_url || w.status === "unavailable") {
+      videoStatusNote = "";
+      stopVideo();
+      return;
+    }
+    const r = gridRect(w);
+    videoEl.style.left   = (((r.x + 4) / W) * 100) + "%";
+    videoEl.style.top    = (((r.y + 4) / H) * 100) + "%";
+    videoEl.style.width  = (((r.w - 8) / W) * 100) + "%";
+    videoEl.style.height = (((r.h - 8) / H) * 100) + "%";
+
+    if (activeStreamUrl !== w.stream_url) {
+      clearVideoTimer();
+      videoStatusNote = "";
+      activeStreamUrl = w.stream_url;
+      videoEl.classList.remove("live");
+      videoEl.src = w.stream_url;
+      videoEl.play().catch(() => {});
+      videoCheckTimer = setTimeout(() => {
+        if (activeStreamUrl && videoEl.videoWidth === 0) {
+          const codec = currentVideoCodec();
+          videoStatusNote = codec === "HEVC"
+            ? "HEVC VIDEO \u2014 BROWSER DECODER UNAVAILABLE"
+            : "CONNECTING TO STREAM...";
+          render();
+        }
+      }, 3000);
+    }
+  }
+  videoEl.addEventListener("loadedmetadata", checkVideoFrames);
+  videoEl.addEventListener("playing", checkVideoFrames);
+  videoEl.addEventListener("resize", checkVideoFrames);
+  videoEl.addEventListener("error", () => {
+    clearVideoTimer();
+    videoEl.classList.remove("live");
+    const codec = currentVideoCodec();
+    videoStatusNote = codec === "HEVC"
+      ? "HEVC VIDEO \u2014 BROWSER DECODER UNAVAILABLE"
+      : "STREAM UNAVAILABLE \u2014 RETRYING...";
+    render();
+  });
+
+  const params = new URLSearchParams(location.search);
+  let screensMeta = [];
+  let selectedScreen = params.get("screen") || "tv-right";
+  let pinnedPageParam = params.get("page") || null;
+  let autoRotate = !pinnedPageParam;
+  let rotEntries = [];
+  let rotIdx = 0;
+  let nextFlipAt = 0;
+  let shownId = pinnedPageParam || "";
+  let pageCache = {};
+  let activeAlerts = [];
+  let ws = null;
+  let reconnectTimer = null;
+
+  function setWsBadge(cls, text) {
+    wsStatusEl.innerHTML = '<span class="dot ' + cls + '"></span>' + text;
+  }
+
+  function render() {
+    renderPage(pageCache[shownId] || null, activeAlerts);
+  }
+
+  function renderControls() {
+    screenBtnsEl.innerHTML = "";
+    for (const s of screensMeta) {
+      const b = document.createElement("button");
+      b.className = s.id === selectedScreen ? "active" : "";
+      b.innerHTML = '<span class="dot ' + (s.connected ? "on" : "") + '"></span>' + s.name;
+      b.onclick = () => selectScreen(s.id);
+      screenBtnsEl.appendChild(b);
+    }
+    rotBtnsEl.innerHTML = "";
+    rotEntries.forEach((p, idx) => {
+      const b = document.createElement("button");
+      b.className = "pill" + (p.id === shownId && (!autoRotate || idx === rotIdx) ? " active" : "");
+      b.textContent = p.id.toUpperCase();
+      b.title = p.id + " (" + p.dwell_s + "s)";
+      b.onclick = () => {
+        autoRotate = false;
+        shownId = p.id;
+        rotIdx = idx;
+        updateModeBtn();
+        renderControls();
+        render();
+      };
+      rotBtnsEl.appendChild(b);
+    });
+    updateModeBtn();
+  }
+
+  function updateModeBtn() {
+    modeBtn.className = "pill" + (autoRotate ? " active" : "");
+    modeBtn.textContent = autoRotate ? "AUTO" : "HOLD";
+  }
+
+  modeBtn.onclick = () => {
+    autoRotate = !autoRotate;
+    if (autoRotate && rotEntries.length) {
+      nextFlipAt = Date.now() + ((rotEntries[rotIdx] && rotEntries[rotIdx].dwell_s) || 25) * 1000;
+    }
+    updateModeBtn();
+    renderControls();
+  };
+
+  function selectScreen(sid) {
+    if (sid === selectedScreen) return;
+    selectedScreen = sid;
+    pinnedPageParam = null;
+    autoRotate = true;
+    pageCache = {};
+    rotEntries = [];
+    rotIdx = 0;
+    shownId = "";
+    stopVideo();
+    const u = new URL(location.href);
+    u.searchParams.set("screen", sid);
+    u.searchParams.delete("page");
+    history.replaceState(null, "", u);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ t: "subscribe", screen: sid }));
+    }
+    renderControls();
+    render();
+  }
+
+  function applyPatch(pageId, rev, ops) {
+    const pg = pageCache[pageId];
+    if (!pg || !Array.isArray(pg.widgets)) return;
+    const byId = new Map(pg.widgets.map(w => [w.id, w]));
+    for (const op of ops) {
+      const target = byId.get(op.id);
+      if (target && op.set) Object.assign(target, op.set);
+    }
+    pg.rev = rev;
+  }
+
+  function connectWs() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const url = proto + "//" + location.host + "/viewer/ws?screen=" + encodeURIComponent(selectedScreen);
+    setWsBadge("warn", "CONNECTING");
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      rctx.linkDown = false;
+      setWsBadge("on", "WS LIVE");
+      if (pinnedPageParam) {
+        ws.send(JSON.stringify({ t: "request_page", page_id: pinnedPageParam }));
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      let m;
+      try { m = JSON.parse(ev.data); } catch (e) { return; }
+      const t = m.t;
+      if (t === "config") {
+        if (m.clock && m.clock.epoch_ms) {
+          rctx.timeOffsetS = Math.round(m.clock.epoch_ms / 1000) - Math.floor(Date.now() / 1000);
+          rctx.utcOffsetS = Number(m.clock.utc_offset_s != null ? m.clock.utc_offset_s : rctx.utcOffsetS);
+        }
+        rotEntries = (m.pages || [])
+          .filter(p => p.enabled !== false && p.rotate)
+          .map(p => ({ id: p.id, dwell_s: Math.max(5, Math.min(600, Number(p.dwell_s || 25))) }));
+        if (!shownId) {
+          shownId = m.home_page || (rotEntries[0] ? rotEntries[0].id : "");
+          const i = rotEntries.findIndex(p => p.id === shownId);
+          rotIdx = i >= 0 ? i : 0;
+          nextFlipAt = Date.now() + ((rotEntries[rotIdx] && rotEntries[rotIdx].dwell_s) || 25) * 1000;
+        }
+        renderControls();
+        render();
+      } else if (t === "time") {
+        if (m.epoch_ms) rctx.timeOffsetS = Math.round(m.epoch_ms / 1000) - Math.floor(Date.now() / 1000);
+        if (typeof m.utc_offset_s === "number") rctx.utcOffsetS = m.utc_offset_s;
+      } else if (t === "page") {
+        pageCache[m.page_id] = m;
+        if (!m.background && !pinnedPageParam && !shownId) shownId = m.page_id;
+        if (m.page_id === shownId) render();
+      } else if (t === "patch") {
+        applyPatch(m.page_id, m.rev, m.ops || []);
+        if (m.page_id === shownId) render();
+      } else if (t === "alerts") {
+        activeAlerts = Array.isArray(m.active) ? m.active : [];
+        render();
+      } else if (t === "mirror_state") {
+        const s = screensMeta.find(x => x.id === m.screen);
+        if (s) { s.connected = !!m.pi_connected; s.pi_page = m.pi_page; }
+        if (autoRotate && m.screen === selectedScreen && m.pi_page && pageCache[m.pi_page] && m.pi_page !== shownId) {
+          shownId = m.pi_page;
+          const i = rotEntries.findIndex(p => p.id === shownId);
+          if (i >= 0) {
+            rotIdx = i;
+            nextFlipAt = Date.now() + rotEntries[rotIdx].dwell_s * 1000;
+          }
+          renderControls();
+          render();
+        } else {
+          renderControls();
+        }
+      }
+    };
+
+    ws.onclose = () => {
+      rctx.linkDown = true;
+      setWsBadge("err", "RECONNECTING");
+      render();
+      reconnectTimer = setTimeout(connectWs, 2000);
+    };
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  }
+
+  setInterval(() => {
+    rctx.flashOn = !rctx.flashOn;
+    if (autoRotate && rotEntries.length > 1 && Date.now() >= nextFlipAt) {
+      rotIdx = (rotIdx + 1) % rotEntries.length;
+      const nextId = rotEntries[rotIdx].id;
+      nextFlipAt = Date.now() + rotEntries[rotIdx].dwell_s * 1000;
+      if (pageCache[nextId]) {
+        shownId = nextId;
+        renderControls();
+      }
+    }
+    render();
+  }, 1000);
+
+  function toggleFs() {
+    if (!document.fullscreenElement) {
+      if (document.documentElement.requestFullscreen) {
+        document.documentElement.requestFullscreen().catch(() => document.body.classList.toggle("fs"));
+      } else {
+        document.body.classList.toggle("fs");
+      }
+    } else if (document.exitFullscreen) {
+      document.exitFullscreen();
+    }
+  }
+  fsBtn.onclick = toggleFs;
+  fsHint.onclick = toggleFs;
+  document.addEventListener("fullscreenchange", () => {
+    document.body.classList.toggle("fs", !!document.fullscreenElement);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "f" || e.key === "F") toggleFs();
+  });
+
+  fetch("/viewer/api/screens")
+    .then(r => r.json())
+    .then(d => {
+      screensMeta = d.screens || [];
+      if (!screensMeta.some(s => s.id === selectedScreen) && screensMeta.length) {
+        selectedScreen = screensMeta[0].id;
+      }
+      renderControls();
+      connectWs();
+    })
+    .catch(() => connectWs());
+})();
+</script>
+</body>
+</html>
