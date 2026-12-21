@@ -897,7 +897,81 @@ static void mk_chip(mfd_fb_t *fb, const mfd_font_face_t *f, int x, int y, int h,
     mfd_font_draw(fb, f, x + 4, y + (h - f->cell_h) / 2, label, col);
 }
 
+
+/* Short week blocks (option B, Dec 21 2026): on g3 a 15-30 minute block is
+ * shorter than its text, so the text spills past the top and bottom borders
+ * and they read as lines struck through it. For week blocks under 24 px tall,
+ * drop the top and bottom borders, keep the side edges, and clear a small
+ * halo behind each glyph so no gridline or neighbouring border crosses it.
+ * Short blocks are redrawn in a deferred pass after all other events. */
+#define CG_SHORT_MAX_H 24
+#define CG_MAX_SHORT 96
+typedef struct {
+    int bx0, bx1, by0, by1, y0, y1;
+    mfd_color_t cc;
+    const mfd_json_val_t *ev;
+} cg_short_t;
+static cg_short_t cg_short[CG_MAX_SHORT];
+static int cg_nshort = 0;
+static mfd_color_t cg_bg[1920 * 1080];
+
+static int cg_glyph_index(uint32_t cp) {
+    if (cp >= 0x20 && cp <= 0x7E) return (int)cp - 0x20;
+    for (int i = 95; i < mfd_font_num_glyphs; i++)
+        if (mfd_font_codepoints[i] == cp) return i;
+    return '?' - 0x20;
+}
+
+static uint32_t cg_next_cp(const unsigned char **pp) {
+    const unsigned char *p = *pp;
+    uint32_t cp = p[0];
+    if (cp < 0x80) { p += 1; }
+    else if ((cp & 0xE0) == 0xC0 && p[1]) { cp = ((cp & 0x1F) << 6) | (p[1] & 0x3F); p += 2; }
+    else if ((cp & 0xF0) == 0xE0 && p[1] && p[2]) { cp = ((cp & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
+    else if ((cp & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) { cp = ((cp & 7) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F); p += 4; }
+    else { cp = '?'; p += 1; }
+    *pp = p;
+    return cp;
+}
+
+/* pass 0: halo (2 px sideways, 1 px vertically) in the block fill inside the
+ * block and in the saved pre-grid background outside it; pass 1: the glyphs */
+static void cg_halo_text(mfd_fb_t *fb, const mfd_font_face_t *f, int x, int y, const char *t,
+                         mfd_color_t col, const cg_short_t *q) {
+    size_t gb = (size_t)f->cell_h * (size_t)f->row_bytes;
+    for (int pass = 0; pass < 2; pass++) {
+        int cx = x;
+        const unsigned char *p = (const unsigned char *)t;
+        while (*p) {
+            uint32_t cp = cg_next_cp(&p);
+            if (cp == '\n') break;
+            const uint8_t *bmp = f->bitmaps + (size_t)cg_glyph_index(cp) * gb;
+            for (int row = 0; row < f->cell_h; row++) {
+                for (int c = 0; c < f->adv_w; c++) {
+                    if (!(bmp[row * f->row_bytes + (c >> 3)] & (0x80u >> (c & 7)))) continue;
+                    int px = cx + c, py = y + row;
+                    if (pass == 0) {
+                        for (int dy = -1; dy <= 1; dy++) {
+                            for (int dx = -2; dx <= 2; dx++) {
+                                int qx = px + dx, qy = py + dy;
+                                if (qx < q->bx0 + 2 || qx >= q->bx1 - 2 || qy < 0 || qy >= fb->height) continue;
+                                bool inside = (qy >= q->by0 && qy < q->by1);
+                                fb->backbuf[(size_t)qy * fb->width + qx] =
+                                    inside ? cg_dark(q->cc) : cg_bg[(size_t)qy * fb->width + qx];
+                            }
+                        }
+                    } else if (px >= 0 && py >= 0 && px < fb->width && py < fb->height) {
+                        fb->backbuf[(size_t)py * fb->width + px] = col;
+                    }
+                }
+            }
+            cx += f->adv_w;
+        }
+    }
+}
+
 static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    cg_nshort = 0;
     const int W = fb->width, H = fb->height;
     const mfd_color_t CYAN = mfd_rgb565(0, 220, 230);
     const mfd_color_t DIMC = mfd_rgb565(0, 90, 100);
@@ -981,7 +1055,10 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
                 int yy = 112 + slot * 16;
                 if (yy + 14 > 146) continue;
                 mfd_fb_fill_rect(fb, x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, cg_dark(cc));
-                mfd_fb_stroke_rect(fb, x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, 1, cc);
+                /* option B for all-day chips: the 16 px text reaches the 1 px top and
+                 * bottom borders, so keep only the side edges */
+                mfd_fb_fill_rect(fb, x0 + 4, yy, 1, 14, cc);
+                mfd_fb_fill_rect(fb, (x1 - 6) - 1, yy, 1, 14, cc);
                 char t[160];
                 cg_fit(f16, mfd_json_str(a, "title", ""), (x1 - 6) - (x0 + 8) - 2, t, sizeof(t));
                 mfd_font_draw(fb, f16, x0 + 8, yy - 2, t, cc);
@@ -989,6 +1066,10 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
         }
     }
 
+    if (week && W <= 1920 && H <= 1080) {
+        /* background before the gridlines, used to clear the halo outside short blocks */
+        memcpy(cg_bg, fb->backbuf, (size_t)W * (size_t)H * sizeof(mfd_color_t));
+    }
     /* Time grid, 15-minute rows */
     for (int m = start_min; m <= end_min; m += 15) {
         int y = top + (int)((double)(m - start_min) / span * (bottom - top) + 0.5);
@@ -1027,6 +1108,14 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
             if (bx1 - bx0 < 3 || by1 - by0 < 2) continue;
             mfd_fb_fill_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, cg_dark(cc));
             mfd_fb_stroke_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
+            if (week && (by1 - by0) < CG_SHORT_MAX_H && W <= 1920 && H <= 1080) {
+                if (cg_nshort < CG_MAX_SHORT) {
+                    cg_short_t *q = &cg_short[cg_nshort++];
+                    q->bx0 = bx0; q->bx1 = bx1; q->by0 = by0; q->by1 = by1;
+                    q->y0 = y0; q->y1 = y1; q->cc = cc; q->ev = e;
+                }
+                continue;   /* drawn in the deferred short-block pass */
+            }
 
             /* MOCK: larger event text. week 20 px, today 28 px; shrink a step if the block is short. */
             const mfd_json_val_t *who = mfd_json_get(e, "who");
@@ -1210,6 +1299,61 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
         char t[160];
         cg_fit(f16, note, (x1 - x0) - 16, t, sizeof(t));
         cg_center(fb, f16, x0, x1, top + 4, t, cg_color(c, "color", CYAN));
+    }
+
+    /* Deferred pass: short week blocks, option B */
+    if (week && cg_nshort > 0) {
+        const mfd_font_face_t *fs = mfd_font_nearest(16);
+        for (int k = 0; k < cg_nshort; k++) {
+            cg_short_t *q = &cg_short[k];
+            for (int j = q->by0; j < q->by1; j++) {
+                if (j < 0 || j >= H) continue;
+                for (int i = q->bx0; i < q->bx1; i++)
+                    if (i >= 0 && i < W) fb->backbuf[(size_t)j * W + i] = cg_bg[(size_t)j * W + i];
+            }
+        }
+        for (int m = start_min; m <= end_min; m += 15) {
+            int y = top + (int)((double)(m - start_min) / span * (bottom - top) + 0.5);
+            mfd_color_t gc = (m % 60 == 0) ? HOUR : GRID;
+            if (y < 0 || y >= H) continue;
+            for (int k = 0; k < cg_nshort; k++) {
+                cg_short_t *q = &cg_short[k];
+                if (y >= q->by0 && y < q->by1)
+                    for (int i = q->bx0; i < q->bx1; i++)
+                        if (i >= 0 && i < W) fb->backbuf[(size_t)y * W + i] = gc;
+            }
+        }
+        for (int k = 0; k < cg_nshort; k++) {
+            cg_short_t *q = &cg_short[k];
+            int bw = q->bx1 - q->bx0, bh = q->by1 - q->by0;
+            int t = (bw > 6 && bh > 6) ? 2 : 1;
+            mfd_fb_fill_rect(fb, q->bx0, q->by0, bw, bh, cg_dark(q->cc));
+            mfd_fb_fill_rect(fb, q->bx0, q->by0, t, bh, q->cc);
+            mfd_fb_fill_rect(fb, q->bx1 - t, q->by0, t, bh, q->cc);
+        }
+        /* keep labels of back-to-back short blocks in the same lane from touching */
+        int ly[CG_MAX_SHORT], lhh = 18;
+        for (int k = 0; k < cg_nshort; k++) ly[k] = (cg_short[k].y0 + cg_short[k].y1) / 2 - lhh / 2;
+        for (int pass = 0; pass < 8; pass++) {
+            for (int a = 0; a < cg_nshort; a++) {
+                for (int b = a + 1; b < cg_nshort; b++) {
+                    cg_short_t *A = &cg_short[a], *B = &cg_short[b];
+                    if (A->bx0 >= B->bx1 || B->bx0 >= A->bx1) continue;
+                    int *u = ly[a] <= ly[b] ? &ly[a] : &ly[b];
+                    int *d = ly[a] <= ly[b] ? &ly[b] : &ly[a];
+                    int overlap = (*u + lhh + 1) - *d;
+                    if (overlap > 0) { int push = (overlap + 1) / 2; *u -= push; *d += overlap - push; }
+                }
+            }
+        }
+        for (int k = 0; k < cg_nshort; k++) {
+            cg_short_t *q = &cg_short[k];
+            int tx = q->bx0 + 6;
+            char t[200];
+            cg_fit(fs, mfd_json_str(q->ev, "title", ""), (q->bx1 - 3) - tx, t, sizeof(t));
+            int ty = ly[k] + lhh / 2 - fs->cell_h / 2;
+            cg_halo_text(fb, fs, tx, ty, t, q->cc, q);
+        }
     }
 
     /* Red now-line from the synced local clock */

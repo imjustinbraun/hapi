@@ -930,11 +930,15 @@
         const yy = 112 + slot * 16;
         if (yy + 14 > 146) continue;
         fillRect(x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, scaleColor(cc, 5));
-        strokeRect(x0 + 4, yy, (x1 - 6) - (x0 + 4), 14, 1, cc);
+        /* option B for all-day chips: keep only the side edges */
+        fillRect(x0 + 4, yy, 1, 14, cc);
+        fillRect((x1 - 6) - 1, yy, 1, 14, cc);
         drawText(f16, x0 + 8, yy - 2, cgFit(f16, a.title || "", (x1 - 6) - (x0 + 8) - 2), cc);
       }
     }
 
+    const cgShort = [];
+    const cgBg = (week) ? ctx.getImageData(0, 0, W, H) : null;
     for (let m = startMin; m <= endMin; m += 15) {
       const y = top + Math.round(((m - startMin) / span) * (bottom - top));
       if (m % 60 === 0) {
@@ -963,6 +967,10 @@
       if (bx1 - bx0 < 3 || by1 - by0 < 2) continue;
       fillRect(bx0, by0, bx1 - bx0, by1 - by0, scaleColor(cc, 5));
       strokeRect(bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
+      if (week && (by1 - by0) < 24) {
+        cgShort.push({ bx0, bx1, by0, by1, y0, y1, cc, title: e.title || "" });
+        continue;   /* drawn in the deferred short-block pass */
+      }
 
       const who = Array.isArray(e.who) ? e.who : [];
       const maxW = (x1 - 6) - (x0 + 6);
@@ -1008,6 +1016,88 @@
       const x0 = gutter + Math.floor(i * colW), x1 = gutter + Math.floor((i + 1) * colW);
       if (c.empty) cgCenter(f16, x0, x1, top + 16, "NO EVENTS TODAY", DIMC);
       if (c.allday_note) cgCenter(f16, x0, x1, top + 4, cgFit(f16, c.allday_note, (x1 - x0) - 16), cgColor(c, "color", CYAN));
+    }
+
+    /* Deferred pass: short week blocks, option B. Drop the top and bottom
+     * borders, keep the side edges, and clear a small halo behind each glyph
+     * so no gridline or neighbouring border crosses the text. */
+    if (week && cgShort.length) {
+      const fs = f16;
+      const putBg = (img, x, y) => {
+        const i = (y * W + x) * 4;
+        img.data[i] = cgBg.data[i]; img.data[i + 1] = cgBg.data[i + 1];
+        img.data[i + 2] = cgBg.data[i + 2]; img.data[i + 3] = 255;
+      };
+      let img = ctx.getImageData(0, 0, W, H);
+      for (const q of cgShort) {
+        for (let j = Math.max(0, q.by0); j < Math.min(H, q.by1); j++)
+          for (let i = Math.max(0, q.bx0); i < Math.min(W, q.bx1); i++) putBg(img, i, j);
+      }
+      ctx.putImageData(img, 0, 0);
+      for (let m = startMin; m <= endMin; m += 15) {
+        const y = top + Math.round(((m - startMin) / span) * (bottom - top));
+        const gc = (m % 60 === 0) ? HOUR : GRID;
+        for (const q of cgShort) if (y >= q.by0 && y < q.by1) fillRect(q.bx0, y, q.bx1 - q.bx0, 1, gc);
+      }
+      for (const q of cgShort) {
+        const bw = q.bx1 - q.bx0, bh = q.by1 - q.by0;
+        const t = (bw > 6 && bh > 6) ? 2 : 1;
+        fillRect(q.bx0, q.by0, bw, bh, scaleColor(q.cc, 5));
+        fillRect(q.bx0, q.by0, t, bh, q.cc);
+        fillRect(q.bx1 - t, q.by0, t, bh, q.cc);
+      }
+      const ly = cgShort.map(q => Math.floor((q.y0 + q.y1) / 2) - 9), lhh = 18;
+      for (let pass = 0; pass < 8; pass++) {
+        for (let a = 0; a < cgShort.length; a++) {
+          for (let b = a + 1; b < cgShort.length; b++) {
+            const A = cgShort[a], B = cgShort[b];
+            if (A.bx0 >= B.bx1 || B.bx0 >= A.bx1) continue;
+            const ui = ly[a] <= ly[b] ? a : b, di = ly[a] <= ly[b] ? b : a;
+            const overlap = (ly[ui] + lhh + 1) - ly[di];
+            if (overlap > 0) { const push = Math.floor((overlap + 1) / 2); ly[ui] -= push; ly[di] += overlap - push; }
+          }
+        }
+      }
+      /* glyph mask on an offscreen canvas, dilated 2 px sideways and 1 px vertically */
+      if (!drawCalgrid._mask) drawCalgrid._mask = document.createElement("canvas");
+      const mc = drawCalgrid._mask;
+      mc.width = W; mc.height = H;
+      const mctx = mc.getContext("2d", { willReadFrequently: true });
+      const labels = cgShort.map((q, k) => {
+        const tx = q.bx0 + 6;
+        const t = cgFit(fs, q.title, (q.bx1 - 3) - tx);
+        const ty = ly[k] + Math.floor(lhh / 2) - Math.floor(fs.cellH / 2);
+        return { tx, ty, t };
+      });
+      mctx.clearRect(0, 0, W, H);
+      mctx.font = fs.font; mctx.fillStyle = "#fff"; mctx.textBaseline = "top"; mctx.textAlign = "left";
+      const yOff = Math.round((fs.cellH - fs.px) * 0.45);
+      labels.forEach(l => { if (l.t) mctx.fillText(String(l.t).split("\n")[0], Math.round(l.tx), Math.round(l.ty + yOff)); });
+      const mask = mctx.getImageData(0, 0, W, H).data;
+      const on = (x, y) => x >= 0 && y >= 0 && x < W && y < H && mask[(y * W + x) * 4 + 3] > 40;
+      img = ctx.getImageData(0, 0, W, H);
+      cgShort.forEach((q, k) => {
+        const l = labels[k];
+        const dp = parseRgb(scaleColor(q.cc, 5));
+        const dr = dp[0], dg = dp[1], db = dp[2];
+        const y0m = Math.max(0, l.ty - 2), y1m = Math.min(H, l.ty + fs.cellH + 2);
+        for (let y = y0m; y < y1m; y++) {
+          for (let x = Math.max(0, q.bx0 + 2); x < Math.min(W, q.bx1 - 2); x++) {
+            let hit = false;
+            for (let dy = -1; dy <= 1 && !hit; dy++)
+              for (let dx = -2; dx <= 2; dx++) if (on(x + dx, y + dy)) { hit = true; break; }
+            if (!hit) continue;
+            if (y >= q.by0 && y < q.by1) {
+              const i = (y * W + x) * 4;
+              img.data[i] = dr; img.data[i + 1] = dg; img.data[i + 2] = db; img.data[i + 3] = 255;
+            } else {
+              putBg(img, x, y);
+            }
+          }
+        }
+      });
+      ctx.putImageData(img, 0, 0);
+      cgShort.forEach((q, k) => drawText(fs, labels[k].tx, labels[k].ty, labels[k].t, q.cc));
     }
 
     const d = syncedLocalDate();
