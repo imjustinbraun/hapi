@@ -1535,7 +1535,8 @@ WHO_COLORS: dict[str, tuple[int, int, int]] = {
     "EUGENE": (70, 130, 255),    # blue
     "LEROY": (255, 150, 40),     # orange
     "CLIFFORD": (190, 125, 70),  # brown
-    "ROUTINE": (60, 210, 110),
+    "ROUTINE": (100, 200, 255),  # sky blue, was green; Justin, Dec 21, 2026
+    "IMPORTANT": (170, 35, 45),  # dark red; Justin, Dec 21, 2026
     "JUSTIN": PERSON_BLUE,
     "ALE": PERSON_PINK,
     "RIPPLE": PERSON_YELLOW,
