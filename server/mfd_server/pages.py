@@ -598,24 +598,26 @@ def build_page_d1(
         col = ridx % 6
         row = ridx // 6
         tx = col * 8
-        ty = 2 + row * 5 + 4  # bottom grid row of the room tile
-        lx = tx
-        for k, (m_eid, tag, tw) in enumerate(tags):
-            stt = motion_state.get(m_eid, "unknown")
-            color = "amber" if stt == "motion" else ("gray" if stt == "clear" else "dim")
-            widgets.append({
-                "id": f"mot_{ridx}_{k}",
-                "type": "label",
-                "rect": [lx, ty, tw, 1],
-                "text": tag,
-                "size": "small",
-                "color": color,
-                "align": "left",
-                "ts": store.last_event_ts or now,
-                "stale_after_s": 900,
-                "stale": stale_ha,
-            })
-            lx += tw
+        ty = 2 + row * 5
+        n = len(tags)
+        # Stack area at the bottom-left of the room tile: 3 rows tall for 3-4 tags,
+        # 2 rows for 1-2 tags, so the blocks stay clear of the temperature value.
+        h = 3 if n >= 3 else 2
+        items = [
+            {"text": tag, "state": motion_state.get(m_eid, "unknown")}
+            for (m_eid, tag, _tw) in tags
+        ]
+        # motionstack needs the client/viewer support added for it; until that is
+        # deployed the old clients ignore this widget type.
+        widgets.append({
+            "id": f"mot_{ridx}",
+            "type": "motionstack",
+            "rect": [tx, ty + 5 - h, 3, h],
+            "items": items,
+            "ts": store.last_event_ts or now,
+            "stale_after_s": 900,
+            "stale": stale_ha,
+        })
 
     # 5. Bottom-right top: Gas Furnace Use daily bar chart (14 days) (x=24..48, y=12..19)
     from datetime import timedelta

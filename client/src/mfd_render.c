@@ -1713,6 +1713,49 @@ static void draw_motiongrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_ren
     if (stale) draw_stale_tag(fb, r);
 }
 
+
+/* Compact vertical stack of motion tags inside a room tile (d1, Dec 21, 2026).
+ * Each item keeps its text. Every item is drawn as a small block: black backing so the
+ * sparkline does not run through the text, dim outline when clear, gray outline when
+ * unknown. While a sensor detects motion the block gets a yellow (amber) outline and
+ * yellow text. Items stack bottom-up from the bottom-left of the rect.
+ * {"type":"motionstack","rect":[x,y,w,h],"items":[{"text":"FD","state":"clear"}, ...]}
+ */
+static void draw_motionstack(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    px_rect_t r = grid_rect(fb, w);
+    bool stale = is_widget_stale(w, ctx);
+    const mfd_json_val_t *items = mfd_json_get(w, "items");
+    if (!items || items->type != JSON_ARRAY || items->u.arr.len == 0) return;
+    int n = (int)items->u.arr.len;
+    const mfd_font_face_t *f = mfd_font_nearest(16);
+    int row_h = f->cell_h + 6;   /* block height */
+    int gap = 2;
+    int max_tw = 0;
+    for (int i = 0; i < n; i++) {
+        int tw = mfd_font_measure(f, mfd_json_str(items->u.arr.items[i], "text", ""));
+        if (tw > max_tw) max_tw = tw;
+    }
+    int bw = max_tw + 12;
+    if (bw > r.w - 8) bw = r.w - 8;
+    int bx = r.x + 7;
+    int bottom = r.y + r.h - 7;
+    for (int i = 0; i < n; i++) {
+        const mfd_json_val_t *it = items->u.arr.items[i];
+        const char *state = mfd_json_str(it, "state", "unknown");
+        bool on = strcmp(state, "motion") == 0;
+        bool clear = strcmp(state, "clear") == 0;
+        int by = bottom - (n - i) * row_h - (n - 1 - i) * gap;
+        if (by < r.y) by = r.y;
+        mfd_fb_fill_rect(fb, bx, by, bw, row_h, MFD_COL_BLACK);
+        mfd_color_t outline = on ? MFD_COL_AMBER : MFD_COL_GRAY;
+        if (stale) outline = MFD_COL_GRAY;
+        mfd_fb_stroke_rect(fb, bx, by, bw, row_h, on ? 2 : 1, outline);
+        mfd_color_t tc = stale ? MFD_COL_GRAY : (on ? MFD_COL_AMBER : (clear ? mfd_rgb565(150, 150, 150) : MFD_COL_GRAY));
+        mfd_font_draw_aligned(fb, f, bx, by + (row_h - f->cell_h) / 2, bw,
+                              "center", mfd_json_str(it, "text", ""), tc);
+    }
+}
+
 void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
                      const mfd_json_val_t *alerts_arr, const mfd_render_ctx_t *ctx) {
     mfd_fb_clear(fb, MFD_COL_BLACK);
@@ -1731,6 +1774,7 @@ void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
             else if (strcmp(t, "table") == 0)       draw_table(fb, w, ctx);
             else if (strcmp(t, "tile") == 0)        draw_tile(fb, w, ctx);
             else if (strcmp(t, "motiongrid") == 0)  draw_motiongrid(fb, w, ctx);
+            else if (strcmp(t, "motionstack") == 0) draw_motionstack(fb, w, ctx);
             else if (strcmp(t, "barchart") == 0)    draw_barchart(fb, w, ctx);
             else if (strcmp(t, "forecast") == 0)    draw_forecast(fb, w, ctx);
             else if (strcmp(t, "video") == 0)       draw_video_placeholder(fb, w, ctx);

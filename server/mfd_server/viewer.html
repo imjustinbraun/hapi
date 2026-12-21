@@ -811,6 +811,35 @@
     if (stale) drawStaleTag(r);
   }
 
+  function drawMotionstack(w) {
+    const r = gridRect(w);
+    const stale = isWidgetStale(w);
+    const items = Array.isArray(w.items) ? w.items : [];
+    const n = items.length;
+    if (!n) return;
+    const f = nearestFace(16);
+    const rowH = f.cellH + 6, gap = 2;
+    let maxTw = 0;
+    for (const it of items) maxTw = Math.max(maxTw, measureText(f, it.text || ""));
+    let bw = maxTw + 12;
+    if (bw > r.w - 8) bw = r.w - 8;
+    const bx = r.x + 7;
+    const bottom = r.y + r.h - 7;
+    for (let i = 0; i < n; i++) {
+      const it = items[i];
+      const state = it.state || "unknown";
+      const on = state === "motion", clear = state === "clear";
+      let by = bottom - (n - i) * rowH - (n - 1 - i) * gap;
+      if (by < r.y) by = r.y;
+      fillRect(bx, by, bw, rowH, COLORS.black);
+      let outline = on ? COLORS.amber : COLORS.gray;
+      if (stale) outline = COLORS.gray;
+      strokeRect(bx, by, bw, rowH, on ? 2 : 1, outline);
+      const tc = stale ? COLORS.gray : (on ? COLORS.amber : (clear ? "rgb(150,150,150)" : COLORS.gray));
+      drawAligned(f, bx, by + Math.floor((rowH - f.cellH) / 2), bw, "center", it.text || "", tc);
+    }
+  }
+
   function drawMotiongrid(w) {
     const r = gridRect(w);
     const stale = isWidgetStale(w);
@@ -1238,6 +1267,7 @@
         case "table":       drawTable(w); break;
         case "tile":        drawTile(w); break;
         case "motiongrid":  drawMotiongrid(w); break;
+        case "motionstack": drawMotionstack(w); break;
         case "barchart":    drawBarchart(w); break;
         case "forecast":    drawForecast(w); break;
         case "video":       drawVideoPlaceholder(w); if (!videoWidget) videoWidget = w; break;
