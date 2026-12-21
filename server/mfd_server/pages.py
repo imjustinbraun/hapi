@@ -1193,11 +1193,18 @@ def build_page_h1(
 # client paints them with its "calgrid" widget.
 # ---------------------------------------------------------------------------
 
+# Person colors (Justin's choice, Dec 20, 2026): Ale pink, CharterCaptain green,
+# JB personal blue, Ripple yellow. The Trello person chips below use the same values.
+PERSON_PINK: tuple[int, int, int] = (255, 105, 180)
+PERSON_GREEN: tuple[int, int, int] = (70, 210, 90)
+PERSON_BLUE: tuple[int, int, int] = (90, 150, 255)
+PERSON_YELLOW: tuple[int, int, int] = (255, 220, 40)
+
 CAL_COLUMNS: tuple[tuple[str, tuple[int, int, int]], ...] = (
-    ("ALE", (0, 200, 220)),
-    ("CHARTERCAPTAIN", (255, 176, 32)),
-    ("PERSONAL", (70, 210, 90)),
-    ("RIPPLE", (90, 150, 255)),
+    ("ALE", PERSON_PINK),
+    ("CHARTERCAPTAIN", PERSON_GREEN),
+    ("PERSONAL", PERSON_BLUE),
+    ("RIPPLE", PERSON_YELLOW),
 )
 HOLIDAY_COLOR: tuple[int, int, int] = (220, 80, 180)
 OTHER_COLOR: tuple[int, int, int] = (170, 170, 170)
@@ -1479,8 +1486,10 @@ WHO_COLORS: dict[str, tuple[int, int, int]] = {
     "BUFORD": (255, 150, 40),
     "HENRY": (180, 120, 255),
     "ROUTINE": (60, 210, 110),
-    "JUSTIN": (255, 200, 60),
-    "ALE": (0, 210, 220),
+    "JUSTIN": PERSON_BLUE,
+    "ALE": PERSON_PINK,
+    "RIPPLE": PERSON_YELLOW,
+    "CHARTERCAPTAIN": PERSON_GREEN,
 }
 WHO_OTHER: tuple[int, int, int] = (200, 200, 200)
 
