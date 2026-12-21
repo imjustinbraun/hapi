@@ -82,16 +82,43 @@ void mfd_fb_close(mfd_fb_t *fb) {
     }
 }
 
+/* TVs upstairs and in the office crop the HDMI edges. Shrink the frame so the
+ * margins stay visible even when the TV overscans. */
+#define MFD_OVERSCAN_X 64
+#define MFD_OVERSCAN_Y 36
+
 void mfd_fb_present(mfd_fb_t *fb) {
     if (!fb->hw_fb || !fb->backbuf) return;
-    if (fb->stride_bytes == fb->width * 2) {
-        memcpy(fb->hw_fb, fb->backbuf, (size_t)fb->width * (size_t)fb->height * 2);
-    } else {
-        for (int y = 0; y < fb->height; y++) {
-            memcpy(fb->hw_fb + (size_t)y * (size_t)fb->stride_bytes,
-                   fb->backbuf + (size_t)y * (size_t)fb->width,
-                   (size_t)fb->width * 2);
+    const int mx = MFD_OVERSCAN_X;
+    const int my = MFD_OVERSCAN_Y;
+    const int dw = fb->width - 2 * mx;
+    const int dh = fb->height - 2 * my;
+    if (dw < 16 || dh < 16 || fb->width > 1920) return;
+
+    static int xmap[1920];
+    static int mapped_w = 0;
+    if (mapped_w != fb->width) {
+        for (int x = 0; x < dw; x++) {
+            int sx = x * fb->width / dw;
+            if (sx >= fb->width) sx = fb->width - 1;
+            xmap[x] = sx;
         }
+        mapped_w = fb->width;
+    }
+
+    for (int y = 0; y < fb->height; y++) {
+        uint16_t *dst = (uint16_t *)(fb->hw_fb + (size_t)y * (size_t)fb->stride_bytes);
+        if (y < my || y >= fb->height - my) {
+            memset(dst, 0, (size_t)fb->width * 2);
+            continue;
+        }
+        int sy = (y - my) * fb->height / dh;
+        if (sy >= fb->height) sy = fb->height - 1;
+        const uint16_t *src = fb->backbuf + (size_t)sy * (size_t)fb->width;
+        memset(dst, 0, (size_t)mx * 2);
+        uint16_t *out = dst + mx;
+        for (int x = 0; x < dw; x++) out[x] = src[xmap[x]];
+        memset(dst + mx + dw, 0, (size_t)(fb->width - mx - dw) * 2);
     }
 }
 

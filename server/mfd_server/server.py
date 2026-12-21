@@ -13,6 +13,8 @@ from .calendar_client import CalendarStore
 from .config import ServerConfig
 from .ha_client import HAStore
 from .pages import build_alerts, build_page, get_profile, render_page_ascii, rotation_page_ids
+from .rowing import ROW_PAGE_ID, rotation_pages_for
+from . import detections as det_mod
 from .protocol import diff_widgets, msg_alerts, msg_config, msg_goto, msg_page, msg_patch, msg_ping, msg_time
 from .trello_client import TrelloStore
 
@@ -29,6 +31,8 @@ class ClientSession:
     page_cache: dict[str, list[dict]] = field(default_factory=dict)
     last_alerts: list[dict] = field(default_factory=list)
     last_status: dict = field(default_factory=dict)
+    sent_rotation: tuple[str, ...] = ()
+    row_in_rotation: bool = False
     display: dict = field(default_factory=dict)
     build: str = ""
 
@@ -46,6 +50,8 @@ class MFDServer:
         self.cal = CalendarStore(config.calendar_ics_urls, config.tz_name, snapshot_path=config.calendar_snapshot)
         self.trello = TrelloStore(config.trello_key, config.trello_token, config.trello_board_id,
                                  snapshot_path=config.trello_snapshot, tz_name=config.tz_name)
+        self.detections = det_mod.DetectionStore(config.ha_url, config.ha_token, config.tz_name)
+        det_mod.STORE = self.detections
         self.clients: dict[str, ClientSession] = {}
         self._broadcast_pending = False
         self._last_broadcast = 0.0
@@ -61,6 +67,8 @@ class MFDServer:
             asyncio.create_task(self._heartbeat_loop(), name="mfd-heartbeat"),
             asyncio.create_task(self.cal.run(), name="mfd-calendar"),
             asyncio.create_task(self.trello.run(), name="mfd-trello"),
+            asyncio.create_task(self.detections.run(), name="mfd-detections"),
+            asyncio.create_task(self._detections_page_loop(), name="mfd-detections-paging"),
         ]
 
     async def on_shutdown(self, app: web.Application) -> None:
@@ -70,6 +78,7 @@ class MFDServer:
     async def on_cleanup(self, app: web.Application) -> None:
         self.cal.stop()
         self.trello.stop()
+        self.detections.stop()
         for t in self._bg_tasks:
             t.cancel()
         await asyncio.gather(*self._bg_tasks, return_exceptions=True)
@@ -97,6 +106,9 @@ class MFDServer:
         for pid in rotation_page_ids(get_profile(sess.client_id)):
             if pid not in out:
                 out.append(pid)
+        # Rowing preview: keep the row page fresh while it is in this client's rotation.
+        if sess.row_in_rotation and ROW_PAGE_ID not in out:
+            out.append(ROW_PAGE_ID)
         for pid in sess.page_cache:
             if pid not in out:
                 out.append(pid)
@@ -141,6 +153,16 @@ class MFDServer:
             except Exception as exc:
                 log.warning("Broadcast to %s failed: %s", sess.client_id, exc)
 
+    async def _detections_page_loop(self) -> None:
+        """Push page updates on each 10 s boundary so the camera detections list pages."""
+        while True:
+            now = time.time()
+            await asyncio.sleep(det_mod.PAGE_S - (now % det_mod.PAGE_S) + 0.2)
+            try:
+                await self.broadcast_updates()
+            except Exception as exc:
+                log.warning("Detections paging broadcast failed: %s", exc)
+
     async def _heartbeat_loop(self) -> None:
         tick = 0
         while True:
@@ -148,6 +170,7 @@ class MFDServer:
             tick += 1
             if (self.cal.uses_snapshot or self.trello.uses_snapshot) and tick % 4 == 0:
                 await self.broadcast_updates()
+            await self._sync_rotations()
             for sess in list(self.clients.values()):
                 if sess.ws.closed:
                     continue
@@ -157,6 +180,62 @@ class MFDServer:
                         await sess.ws.send_json(msg_time(self.config.tz_name))
                 except Exception:
                     pass
+
+    @staticmethod
+    def _rotation_sig(pages: list[dict]) -> tuple:
+        """Rotating pages in order with dwell, so order, membership and dwell changes are detected."""
+        return tuple(
+            (p["id"], int(p.get("dwell_s", 25)))
+            for p in pages if p.get("enabled", True) and p.get("rotate", False)
+        )
+
+    async def apply_rotations(self) -> list[str]:
+        """Reload rotation settings and push changed configs to connected clients now."""
+        before = {cid: s.sent_rotation for cid, s in self.clients.items()}
+        await self._sync_rotations()
+        await self.broadcast_updates()
+        return [cid for cid, s in self.clients.items() if before.get(cid) != s.sent_rotation]
+
+    def _rotation_pages(self, client_id: str) -> list[dict]:
+        """Profile pages, plus the rowing preview page while its window is open (attic only)."""
+        return rotation_pages_for(client_id, get_profile(client_id).pages, self.cal, self.config.tz_name)
+
+    async def _sync_rotations(self) -> None:
+        """Push an updated config when the rowing preview window opens or closes."""
+        for sess in list(self.clients.values()):
+            if sess.ws.closed:
+                continue
+            try:
+                pages = self._rotation_pages(sess.client_id)
+                sig = self._rotation_sig(pages)
+                if sig == sess.sent_rotation:
+                    continue
+                prof = get_profile(sess.client_id)
+                active = ROW_PAGE_ID in sig
+                if active:
+                    # Make sure the client has the row page cached before it joins the rotation.
+                    title, widgets = build_page(
+                        ROW_PAGE_ID, self.store, sess.client_id, self.config.tz_name,
+                        self.config.cameras, self.cal, self.trello,
+                    )
+                    rev = sess.page_revs.get(ROW_PAGE_ID, 0) + 1
+                    sess.page_revs[ROW_PAGE_ID] = rev
+                    sess.page_cache[ROW_PAGE_ID] = widgets
+                    await sess.ws.send_json(msg_page(ROW_PAGE_ID, rev, title, widgets, background=True))
+                home_page = sig[0] if sig else (self.config.default_page or prof.home_page)
+                await sess.ws.send_json(msg_config(
+                    profile=prof.profile,
+                    pages=pages,
+                    home_page=home_page,
+                    tz_name=self.config.tz_name,
+                    min_font_px=prof.min_font_px,
+                    max_streams=prof.max_streams,
+                ))
+                sess.sent_rotation = sig
+                sess.row_in_rotation = active
+                log.info("Rotation updated for %s: rowing preview %s", sess.client_id, "on" if active else "off")
+            except Exception as exc:
+                log.warning("Rotation sync for %s failed: %s", sess.client_id, exc)
 
     async def handle_healthz(self, request: web.Request) -> web.Response:
         return web.json_response({
@@ -284,7 +363,8 @@ class MFDServer:
 
         prof = get_profile(client_id)
         # A rotating client starts on the first page of its rotation; otherwise the configured default.
-        rot_ids = rotation_page_ids(prof)
+        cfg_pages = self._rotation_pages(client_id)
+        rot_ids = [p["id"] for p in cfg_pages if p.get("enabled", True) and p.get("rotate", False)]
         home_page = rot_ids[0] if rot_ids else (self.config.default_page or prof.home_page)
         old_sess = self.clients.get(client_id)
         if old_sess and not old_sess.ws.closed:
@@ -297,6 +377,8 @@ class MFDServer:
             current_page=home_page,
             display=hello.get("display") or {},
             build=str(hello.get("build", "")),
+            sent_rotation=self._rotation_sig(cfg_pages),
+            row_in_rotation=ROW_PAGE_ID in rot_ids,
         )
         self.clients[client_id] = sess
         log.info("Client connected: %s (%s)", client_id, sess.build)
@@ -304,7 +386,7 @@ class MFDServer:
         try:
             await ws.send_json(msg_config(
                 profile=prof.profile,
-                pages=list(prof.pages),
+                pages=cfg_pages,
                 home_page=home_page,
                 tz_name=self.config.tz_name,
                 min_font_px=prof.min_font_px,
@@ -382,4 +464,6 @@ class MFDServer:
         app.router.add_get("/pages/{client_id}/{page_id}", self.handle_page_json)
         app.router.add_get("/render/{page_id}.txt", self.handle_render_txt)
         app.router.add_get("/ws", self.handle_ws)
+        from .configurator import setup_configurator
+        setup_configurator(app, self)
         return app

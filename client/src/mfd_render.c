@@ -500,6 +500,79 @@ static void draw_banner(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_
 }
 
 
+
+/* Vertical humidity gauge drawn inside a room tile (BUF-47).
+ * Layout, right-justified inside the tile border:
+ *   pink triangle (house max RH) | data bar (gray track, green fill) | color legend
+ * Scale min..max bottom-up (default 0..80). */
+static double hg_frac(double v, double vmin, double vmax) {
+    double f = (v - vmin) / (vmax - vmin);
+    if (f < 0.0) f = 0.0;
+    if (f > 1.0) f = 1.0;
+    return f;
+}
+
+static void draw_tile_rh_gauge(mfd_fb_t *fb, px_rect_t r, const mfd_json_val_t *g, bool stale) {
+    const int pad = 3;
+    int fx = r.x + pad, fw = r.w - pad * 2, fy = r.y + pad, fh = r.h - pad * 2;
+    int border_r = fx + fw - 1;
+    int border_b = fy + fh - 1;
+    int leg_r = border_r - 3;
+    int leg_w = 6;
+    int leg_l = leg_r - leg_w + 1;
+    int bar_r = leg_l - 3;
+    int bar_w = 12;
+    int bar_l = bar_r - bar_w + 1;
+    int gb = border_b - 21;          /* bottom row of gauge */
+    int gt = gb - 94;                /* top row of gauge */
+    int gh = gb - gt;                /* span in px */
+    double vmin = mfd_json_num(g, "min", 0.0);
+    double vmax = mfd_json_num(g, "max", 80.0);
+    if (vmax <= vmin) vmax = vmin + 1.0;
+    mfd_color_t track = mfd_rgb565(48, 52, 56);
+    mfd_color_t tickc = mfd_rgb565(190, 196, 200);
+
+    /* Data bar track */
+    mfd_fb_fill_rect(fb, bar_l, gt, bar_w, gh + 1, track);
+
+    /* Value fill from the bottom */
+    const mfd_json_val_t *vv = mfd_json_get(g, "value");
+    if (!stale && vv && vv->type == JSON_NUMBER) {
+        int top = gb - (int)lround(hg_frac(vv->u.n, vmin, vmax) * gh);
+        if (top < gb) mfd_fb_fill_rect(fb, bar_l + 1, top, bar_w - 2, gb - top, MFD_COL_GREEN);
+    }
+
+    /* Legend bands on the right */
+    static const struct { double a, b; int c; } bands[] = {
+        {0, 20, 0}, {20, 30, 1}, {30, 50, 2}, {50, 60, 1}, {60, 80, 0}
+    };
+    for (size_t i = 0; i < sizeof(bands) / sizeof(bands[0]); i++) {
+        double a = bands[i].a, b = bands[i].b;
+        if (b <= vmin || a >= vmax) continue;
+        int y_top = gb - (int)lround(hg_frac(b, vmin, vmax) * gh);
+        int y_bot = gb - (int)lround(hg_frac(a, vmin, vmax) * gh);
+        mfd_color_t c = bands[i].c == 0 ? MFD_COL_RED : (bands[i].c == 1 ? MFD_COL_AMBER : MFD_COL_GREEN);
+        if (y_bot > y_top) mfd_fb_fill_rect(fb, leg_l, y_top, leg_w, y_bot - y_top, c);
+    }
+
+    /* Tick lines at 30 and 50 across bar and legend */
+    const double ticks[] = {30.0, 50.0};
+    for (size_t i = 0; i < 2; i++) {
+        if (ticks[i] <= vmin || ticks[i] >= vmax) continue;
+        int y = gb - (int)lround(hg_frac(ticks[i], vmin, vmax) * gh);
+        mfd_fb_hline(fb, bar_l, y, leg_r - bar_l + 1, tickc);
+    }
+
+    /* Pink triangle on the left marking house max RH, pointing right */
+    const mfd_json_val_t *bv = mfd_json_get(g, "bug");
+    if (bv && bv->type == JSON_NUMBER) {
+        int y = gb - (int)lround(hg_frac(bv->u.n, vmin, vmax) * gh);
+        int tip = bar_l - 3;
+        int base = tip - 11;
+        mfd_fb_fill_triangle(fb, tip, y, base, y - 7, base, y + 7, stale ? MFD_COL_GRAY : MFD_COL_MAGENTA);
+    }
+}
+
 static void draw_tile(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
     px_rect_t r = grid_rect(fb, w);
     bool stale = is_widget_stale(w, ctx);
@@ -543,12 +616,23 @@ static void draw_tile(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ct
         mfd_font_draw_aligned(fb, fv2, fx + 8, vy + (fv->cell_h - fv2->cell_h) / 2, fw - 16, "right", val2, v2c);
     }
 
+    /* Optional vertical humidity gauge on the right side of the tile */
+    const mfd_json_val_t *hg = mfd_json_get(w, "rh_gauge");
+    bool has_hg = hg && hg->type == JSON_OBJECT;
+
     /* Optional bottom mini-sparkline */
     const mfd_json_val_t *pts = mfd_json_get(w, "points");
     if (pts && pts->type == JSON_ARRAY && pts->u.arr.len >= 2) {
         int gx = fx + 6;
         int gy = vy + fv->cell_h + 4;
         int gw = fw - 12;
+        if (has_hg) {
+            /* Stop the sparkline before the pink triangle of the gauge */
+            int border_r = fx + fw - 1;
+            int tri_left = border_r - 3 - 6 - 2 - 12 - 3 - 11;
+            int ngw = (tri_left - 6) - gx;
+            if (ngw < gw) gw = ngw;
+        }
         int gh = (fy + fh - 6) - gy;
         if (gw >= 20 && gh >= 14) {
             mfd_fb_hline(fb, gx, gy + gh, gw, MFD_COL_DIM);
@@ -581,6 +665,8 @@ static void draw_tile(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ct
             }
         }
     }
+
+    if (has_hg) draw_tile_rh_gauge(fb, r, hg, stale);
 }
 
 static void draw_barchart(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
@@ -738,6 +824,10 @@ void mfd_render_find_video(const mfd_fb_t *fb, const mfd_json_val_t *page_msg,
 }
 
 /* ------------------------------------------------------------------ */
+static int tr_wrap(const mfd_font_face_t *f, const char *text, int max_w, int max_lines, char lines[][200]);
+static void tr_chip(mfd_fb_t *fb, const mfd_font_face_t *f, int x, int y, int h, const char *label, mfd_color_t col);
+static int tr_chip_w(const mfd_font_face_t *f, const char *label);
+
 /* calgrid: pixel-positioned calendar day/week grid (Today and Week).   */
 /* Coordinates in the widget are absolute 1920x1080 pixels, matching    */
 /* the approved mockups. Layout (columns, lanes, colors) is decided by  */
@@ -788,6 +878,23 @@ static void cg_center(mfd_fb_t *fb, const mfd_font_face_t *f, int x0, int x1, in
                       const char *s, mfd_color_t col) {
     int tw = mfd_font_measure(f, s);
     mfd_font_draw(fb, f, x0 + ((x1 - x0) - tw) / 2, y, s, col);
+}
+
+static int stack_w_calc(const mfd_json_val_t *who, int nwho, const mfd_font_face_t *f) {
+    int m = 0;
+    for (int k = 0; k < nwho; k++) {
+        int cw = mfd_font_measure(f, mfd_json_str(who->u.arr.items[k], "label", "")) + 8;
+        if (cw > m) m = cw;
+    }
+    return m;
+}
+/* MOCK compact owner chip: 3 px side padding, 1 px border */
+static int mk_chip_w(const mfd_font_face_t *f, const char *label) { return mfd_font_measure(f, label) + 8; }
+static void mk_chip(mfd_fb_t *fb, const mfd_font_face_t *f, int x, int y, int h, const char *label, mfd_color_t col) {
+    int w = mk_chip_w(f, label);
+    mfd_fb_fill_rect(fb, x, y, w, h, cg_dark(cg_dark(col)));
+    mfd_fb_stroke_rect(fb, x, y, w, h, 1, col);
+    mfd_font_draw(fb, f, x + 4, y + (h - f->cell_h) / 2, label, col);
 }
 
 static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
@@ -921,61 +1028,165 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
             mfd_fb_fill_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, cg_dark(cc));
             mfd_fb_stroke_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
 
-            bool wide = (x1 - x0) > 180;
-            const mfd_font_face_t *fe = f16;
-            int lh = wide ? 17 : 16;
+            /* MOCK: larger event text. week 20 px, today 28 px; shrink a step if the block is short. */
+            const mfd_json_val_t *who = mfd_json_get(e, "who");
+            int nwho = (who && who->type == JSON_ARRAY) ? (int)who->u.arr.len : 0;
+            const mfd_font_face_t *f24m = mfd_font_nearest(24);
+            const mfd_font_face_t *f32m = mfd_font_nearest(32);
+            const mfd_font_face_t *fe = week ? f24m : f32m;
+            int lh = week ? 29 : 38;
+            int maxlines = 6;
             int max_w = (x1 - 6) - (x0 + 6);
+            int avail_h = (by1 - 2) - (y0 + 2);
+            const char *tl0 = mfd_json_str(e, "time", "");
             const char *title = mfd_json_str(e, "title", "");
-            /* word wrap, max 2 lines */
-            char lines[2][200];
+            char lines[6][200];
             int nl = 0;
-            char cur[200] = "";
-            const char *p = title;
-            bool overflow = false;
-            while (*p) {
-                while (*p == ' ') p++;
-                if (!*p) break;
-                const char *q = p;
-                while (*q && *q != ' ') q++;
-                char word[160];
-                size_t wl = (size_t)(q - p) < sizeof(word) - 1 ? (size_t)(q - p) : sizeof(word) - 1;
-                memcpy(word, p, wl); word[wl] = '\0';
-                char trial[200];
-                if (cur[0]) snprintf(trial, sizeof(trial), "%s %s", cur, word);
-                else snprintf(trial, sizeof(trial), "%s", word);
-                if (mfd_font_measure(fe, trial) <= max_w) {
-                    snprintf(cur, sizeof(cur), "%s", trial);
-                } else {
-                    if (cur[0]) {
-                        if (nl < 2) snprintf(lines[nl++], 200, "%s", cur);
-                        else overflow = true;
+            for (int attempt = 0; attempt < 4; attempt++) {
+                nl = tr_wrap(fe, title, max_w, maxlines, lines);
+                int need = nl * lh + (nwho ? 22 : 0) + ((tl0[0] && !week) ? lh : 0);
+                /* short week blocks (about 25-30 min) may use 20 px text that slightly overhangs the box */
+                int slack = (week && fe == f20) ? 8 : 3;
+                if (need <= avail_h + slack || attempt == 3) break;
+                if (week && fe == f20) break;
+                if (fe == f32m) { fe = f28; lh = 33; }
+                else if (fe == f28) { fe = f24m; lh = 29; }
+                else if (fe == f24m) { fe = f20; lh = 24; }
+                else { fe = f16; lh = 17; }
+            }
+            /* MOCK: prefer the largest size that shows the whole title; step down if it would be cut. */
+            if (!nwho) {
+                const mfd_font_face_t *ladder[5] = {f32m, f28, f24m, f20, f16};
+                int lhs[5] = {38, 33, 29, 24, 17};
+                int start_i = 0;
+                while (ladder[start_i] != fe) start_i++;
+                int chosen = -1;
+                for (int i = start_i; i < 5; i++) {
+                    char tl6[6][200];
+                    int full = tr_wrap(ladder[i], title, max_w, 6, tl6);
+                    int shown = 0;
+                    for (int li = 0; li < full; li++) {
+                        int top_y = y0 + 2 + li * lhs[i];
+                        if (li > 0 && top_y + ladder[i]->cell_h > by1 + 3) break;
+                        shown++;
                     }
-                    snprintf(cur, sizeof(cur), "%s", word);
+                    bool cut = shown < full;
+                    for (int li = 0; li < shown; li++) {
+                        size_t L = strlen(tl6[li]);
+                        if (L >= 3 && strcmp(tl6[li] + L - 3, "\xE2\x80\xA6") == 0) cut = true;
+                    }
+                    if (tl0[0] && !week && y0 + 2 + full * lhs[i] + ladder[i]->cell_h >= y1 + 2) cut = true;
+                    if (!cut) {
+                        chosen = i;
+                        break;
+                    }
                 }
-                p = q;
-            }
-            if (cur[0]) {
-                if (nl < 2) snprintf(lines[nl++], 200, "%s", cur);
-                else overflow = true;
-            }
-            if (overflow && nl == 2) {
-                char t[220];
-                snprintf(t, sizeof(t), "%s\xE2\x80\xA6", lines[1]);
-                memcpy(lines[1], t, 199); lines[1][199] = '\0';
+                if (chosen < 0) {
+                    /* Nothing fits fully: keep the size that shows the most characters. */
+                    int vis_at[5] = {0, 0, 0, 0, 0};
+                    int best = -1, best_i = start_i;
+                    for (int i = start_i; i < 5; i++) {
+                        char tl6[6][200];
+                        int full = tr_wrap(ladder[i], title, max_w, 6, tl6);
+                        int vis = 0;
+                        for (int li = 0; li < full; li++) {
+                            int top_y = y0 + 2 + li * lhs[i];
+                            if (li > 0 && top_y + ladder[i]->cell_h > by1 + 3) break;
+                            for (const char *q = tl6[li]; *q; q++) {
+                                if (((unsigned char)*q & 0xC0) == 0x80) continue;
+                                if ((unsigned char)*q == 0xE2) continue;
+                                vis++;
+                            }
+                        }
+                        vis_at[i] = vis;
+                        if (vis > best) { best = vis; best_i = i; }
+                    }
+                    /* Largest size that still shows at least 85% of the best character count. */
+                    chosen = best_i;
+                    for (int i = start_i; i < 5; i++) {
+                        if (vis_at[i] * 100 >= best * 85) { chosen = i; break; }
+                    }
+                }
+                fe = ladder[chosen]; lh = lhs[chosen];
+                nl = tr_wrap(fe, title, max_w, maxlines, lines);
             }
             int yy = y0 + 2;
+            int chips_w = 0;
+            for (int k = 0; k < nwho; k++) {
+                chips_w += tr_chip_w(f16, mfd_json_str(who->u.arr.items[k], "label", "")) + (k ? 5 : 0);
+            }
+            int chip_mode = 0; /* 0 below title, 1 right of title, 2 stacked right of title */
+            if (nwho && yy + lh + 21 > by1 - 1) {
+                int stack_w = 0;
+                for (int k = 0; k < nwho; k++) {
+                    int cw = mk_chip_w(f16, mfd_json_str(who->u.arr.items[k], "label", ""));
+                    if (cw > stack_w) stack_w = cw;
+                }
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    nl = tr_wrap(fe, title, max_w, maxlines, lines);
+                    int tw = nl > 0 ? mfd_font_measure(fe, lines[0]) : 0;
+                    if (nl == 1 && tw + 8 + chips_w <= max_w) { chip_mode = 1; break; }
+                    if (nl == 1 && tw + 8 + stack_w <= max_w) { chip_mode = 2; break; }
+                    if (fe == f24m) { fe = f20; lh = 24; }
+                    else if (fe == f20) { fe = f16; lh = 17; }
+                    else break;
+                }
+            }
+            int title_y = yy;
+            if (nl == 1 && yy + fe->cell_h > by1 + 1) {
+                /* center a single line vertically in a short block */
+                yy = by0 + ((by1 - by0) - fe->cell_h) / 2 + 1;
+                if (yy < y0 - 4) yy = y0 - 4;
+                title_y = yy;
+            }
             for (int li = 0; li < nl; li++) {
-                if (yy + lh > y1 + 2 && li > 0) break;
-                char t[220];
-                cg_fit(fe, lines[li], max_w, t, sizeof(t));
-                mfd_font_draw(fb, fe, x0 + 6, yy - 1, t, cc);
+                if (yy + fe->cell_h > by1 + 3 && li > 0) break;
+                mfd_font_draw(fb, fe, x0 + 6, yy - 1, lines[li], cc);
                 yy += lh;
             }
+            if (nwho && chip_mode) {
+                int tw = mfd_font_measure(fe, lines[0]);
+                int cx = x0 + 6 + tw + 8;
+                if (chip_mode == 1) {
+                    int chy = by0 + ((by1 - by0) - 20) / 2;
+                    for (int k = 0; k < nwho; k++) {
+                        const mfd_json_val_t *c = who->u.arr.items[k];
+                        const char *lab = mfd_json_str(c, "label", "");
+                        int cw = tr_chip_w(f16, lab);
+                        if (cx + cw > x1 - 5) break;
+                        tr_chip(fb, f16, cx, chy, 20, lab, cg_color(c, "color", WHITE));
+                        cx += cw + 5;
+                    }
+                } else {
+                    int total = nwho * 18 + (nwho - 1) * 1;
+                    int chy = by0 + ((by1 - by0) - total) / 2;
+                    cx = bx1 - 4 - stack_w_calc(who, nwho, f16);
+                    for (int k = 0; k < nwho; k++) {
+                        const mfd_json_val_t *c = who->u.arr.items[k];
+                        const char *lab = mfd_json_str(c, "label", "");
+                        mk_chip(fb, f16, cx, chy, 18, lab, cg_color(c, "color", WHITE));
+                        chy += 19;
+                    }
+                }
+                        } else if (nwho) {
+                int cx = x0 + 6;
+                int chy = yy + 1;
+                for (int k = 0; k < nwho; k++) {
+                    const mfd_json_val_t *c = who->u.arr.items[k];
+                    const char *lab = mfd_json_str(c, "label", "");
+                    int cw = tr_chip_w(f16, lab);
+                    if (cx + cw > x1 - 5 && cx > x0 + 6) { cx = x0 + 6; chy += 23; }
+                    if (chy + 20 > by1 + 2) break;
+                    tr_chip(fb, f16, cx, chy, 20, lab, cg_color(c, "color", WHITE));
+                    cx += cw + 5;
+                }
+                yy = chy + 22;
+            }
             const char *tl = mfd_json_str(e, "time", "");
-            if (tl[0] && yy + 14 < y1) {
+            if (tl[0] && yy + fe->cell_h < y1 + 2) {
                 char t[64];
-                cg_fit(f16, tl, max_w, t, sizeof(t));
-                mfd_font_draw(fb, f16, x0 + 6, yy - 1, t, WHITE);
+                cg_fit(fe, tl, max_w, t, sizeof(t));
+                mfd_font_draw(fb, fe, x0 + 6, yy - 1, t, WHITE);
             }
         }
     }
@@ -1169,28 +1380,30 @@ static void draw_trello_list(mfd_fb_t *fb, const mfd_json_val_t *w) {
     const mfd_color_t DIMC = mfd_rgb565(0, 90, 100);
     const mfd_color_t WHITE = mfd_rgb565(230, 230, 230);
     const mfd_font_face_t *f16 = mfd_font_nearest(16);
-    const mfd_font_face_t *f20 = mfd_font_nearest(20);
+    const mfd_font_face_t *f20 = mfd_font_nearest(28); /* MOCK: rows 20 -> 28 */
+    const mfd_font_face_t *fhdr = mfd_font_nearest(20); /* MOCK: column headers 16 -> 20 */
+    const mfd_font_face_t *fchip = mfd_font_nearest(20); /* MOCK: chips 16 -> 20 */
     const int left = 48, right = W - 48, top = 92, bottom = H - 64;
     mfd_fb_stroke_rect(fb, left, top, right - left, bottom - top, 2, DIMC);
-    mfd_font_draw(fb, f16, left + 18, top + 14, mfd_json_str(w, "subtitle", ""), mfd_rgb565(0, 220, 230));
+    mfd_font_draw(fb, fhdr, left + 18, top + 12, mfd_json_str(w, "subtitle", ""), mfd_rgb565(0, 220, 230));
 
     const int c_list = left + 18, c_task = left + 220, c_who = left + 1180, c_due_r = right - 60;
     int y = top + 58;
-    mfd_font_draw(fb, f16, c_list, y, "LIST", DIMC);
-    mfd_font_draw(fb, f16, c_task, y, "TASK", DIMC);
-    mfd_font_draw(fb, f16, c_who, y, "ASSIGNED", DIMC);
-    mfd_font_draw(fb, f16, c_due_r - mfd_font_measure(f16, "DUE"), y, "DUE", DIMC);
+    mfd_font_draw(fb, fhdr, c_list, y, "LIST", DIMC);
+    mfd_font_draw(fb, fhdr, c_task, y, "TASK", DIMC);
+    mfd_font_draw(fb, fhdr, c_who, y, "ASSIGNED", DIMC);
+    mfd_font_draw(fb, fhdr, c_due_r - mfd_font_measure(fhdr, "DUE"), y, "DUE", DIMC);
     y += 36;
     mfd_fb_fill_rect(fb, left + 12, y, right - left - 24, 1, DIMC);
     y += 14;
 
-    const int row_h = 52;
+    const int row_h = 56;
     const mfd_json_val_t *rows = mfd_json_get(w, "rows");
     int hidden = 0;
     if (rows && rows->type == JSON_ARRAY) {
         for (size_t i = 0; i < rows->u.arr.len; i++) {
             const mfd_json_val_t *r = rows->u.arr.items[i];
-            if (y + 26 > bottom - 6) { hidden = (int)(rows->u.arr.len - i); break; }
+            if (y + 32 > bottom - 6) { hidden = (int)(rows->u.arr.len - i); break; }
             mfd_font_draw(fb, f20, c_list, y, mfd_json_str(r, "list", ""), cg_color(r, "list_color", mfd_rgb565(0, 220, 230)));
             char t[200];
             cg_fit(f20, mfd_json_str(r, "task", ""), c_who - c_task - 24, t, sizeof(t));
@@ -1199,7 +1412,7 @@ static void draw_trello_list(mfd_fb_t *fb, const mfd_json_val_t *w) {
             if (!who || who->type != JSON_ARRAY || who->u.arr.len == 0) {
                 mfd_font_draw(fb, f20, c_who, y, "--", DIMC);
             } else {
-                tr_chips(fb, f16, c_who, y - 2, 26, c_due_r - 90, who);
+                tr_chips(fb, fchip, c_who, y - 1, 32, c_due_r - 90, who);
             }
             const char *due = mfd_json_str(r, "due", "--");
             bool has_due = strcmp(due, "--") != 0;
@@ -1296,6 +1509,66 @@ static void draw_trello(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_
     tr_footer(fb, w);
 }
 
+
+/* Grid of small motion-sensor blocks (BUF-47). Each item: label lines + state
+ * "motion" (highlighted amber), "clear" (dim), or "unknown" (gray). */
+static void draw_motiongrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
+    px_rect_t r = grid_rect(fb, w);
+    bool stale = is_widget_stale(w, ctx);
+    const int pad = 3;
+    int fx = r.x + pad, fy = r.y + pad, fw = r.w - pad * 2, fh = r.h - pad * 2;
+    mfd_fb_stroke_rect(fb, fx, fy, fw, fh, 1, MFD_COL_DIM);
+    const mfd_font_face_t *fl = mfd_font_nearest(16);
+    const char *title = mfd_json_str(w, "title", "MOTION");
+    mfd_font_draw(fb, fl, fx + 8, fy + 5, title, MFD_COL_CYAN);
+
+    const mfd_json_val_t *items = mfd_json_get(w, "items");
+    if (!items || items->type != JSON_ARRAY || items->u.arr.len == 0) return;
+    int n = (int)items->u.arr.len;
+    int active = 0;
+    for (int i = 0; i < n; i++) {
+        if (strcmp(mfd_json_str(items->u.arr.items[i], "state", ""), "motion") == 0) active++;
+    }
+    char cnt[24];
+    snprintf(cnt, sizeof(cnt), "%d/%d", active, n);
+    mfd_font_draw_aligned(fb, fl, fx + 8, fy + 5, fw - 16, "right", cnt, active ? MFD_COL_AMBER : MFD_COL_GRAY);
+
+    int cols = (int)mfd_json_num(w, "cols", 3);
+    if (cols < 1) cols = 1;
+    int rows = (n + cols - 1) / cols;
+    int gx0 = fx + 4, gy0 = fy + 5 + fl->cell_h + 5;
+    int gx1 = fx + fw - 4, gy1 = fy + fh - 6;
+    int gap = 3;
+    int cw = (gx1 - gx0 - gap * (cols - 1)) / cols;
+    int ch = (gy1 - gy0 - gap * (rows - 1)) / rows;
+
+    for (int i = 0; i < n; i++) {
+        const mfd_json_val_t *it = items->u.arr.items[i];
+        int c = i % cols, rr = i / cols;
+        int bx = gx0 + c * (cw + gap);
+        int by = gy0 + rr * (ch + gap);
+        const char *state = mfd_json_str(it, "state", "unknown");
+        bool on = strcmp(state, "motion") == 0;
+        bool unk = strcmp(state, "clear") != 0 && !on;
+        if (on && !stale) {
+            mfd_fb_fill_rect(fb, bx, by, cw, ch, MFD_COL_AMBER);
+        } else {
+            mfd_fb_stroke_rect(fb, bx, by, cw, ch, 1, unk ? MFD_COL_GRAY : MFD_COL_DIM);
+        }
+        const mfd_json_val_t *lines = mfd_json_get(it, "lines");
+        int nl = (lines && lines->type == JSON_ARRAY) ? (int)lines->u.arr.len : 0;
+        int lh = fl->cell_h;
+        int ty = by + (ch - nl * lh) / 2;
+        mfd_color_t tc = on && !stale ? MFD_COL_BLACK : (unk ? MFD_COL_GRAY : mfd_rgb565(120, 120, 120));
+        for (int k = 0; k < nl; k++) {
+            const mfd_json_val_t *ln = lines->u.arr.items[k];
+            if (ln && ln->type == JSON_STRING)
+                mfd_font_draw_aligned(fb, fl, bx + 2, ty + k * lh, cw - 4, "center", ln->u.s, tc);
+        }
+    }
+    if (stale) draw_stale_tag(fb, r);
+}
+
 void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
                      const mfd_json_val_t *alerts_arr, const mfd_render_ctx_t *ctx) {
     mfd_fb_clear(fb, MFD_COL_BLACK);
@@ -1313,6 +1586,7 @@ void mfd_render_page(mfd_fb_t *fb, const mfd_json_val_t *page_msg,
             else if (strcmp(t, "label") == 0)       draw_label(fb, w, ctx);
             else if (strcmp(t, "table") == 0)       draw_table(fb, w, ctx);
             else if (strcmp(t, "tile") == 0)        draw_tile(fb, w, ctx);
+            else if (strcmp(t, "motiongrid") == 0)  draw_motiongrid(fb, w, ctx);
             else if (strcmp(t, "barchart") == 0)    draw_barchart(fb, w, ctx);
             else if (strcmp(t, "forecast") == 0)    draw_forecast(fb, w, ctx);
             else if (strcmp(t, "video") == 0)       draw_video_placeholder(fb, w, ctx);

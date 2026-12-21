@@ -51,7 +51,7 @@ static void apply_patch(mfd_json_val_t *page, const mfd_json_val_t *patch) {
 
 
 #define MAX_PAGES 12
-#define MAX_ROT 8
+#define MAX_ROT 16
 
 static char video_page_id[64] = "";
 

@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Ale AIRE calendar supplement for the MFD display (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=buford
+ExecStart=/usr/bin/python3 /usr/local/bin/mfd-aire-refresh.py

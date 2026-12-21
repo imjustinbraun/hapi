@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import dataclasses
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -30,19 +31,43 @@ ROOM_SPECS: tuple[tuple[str, str, str | None], ...] = (
 )
 
 # 12-room dense overview grid (6 cols x 2 rows): (label, temp_eid, rh_eid, sub_kind, sub_eid)
+# Order set by Justin Dec 20, 2026: row 1 Attic, Master Bed, SW Bed, SE Bed, Up Bath, Garage;
+# row 2 Basement, Living, Dining, Kitchen, Office, Sunroom.
 DENSE_ROOMS: tuple[tuple[str, str, str, str | None, str | None], ...] = (
-    ("BASEMENT", "sensor.wn1820b_temperature_8", "sensor.wn1820b_humidity_8", None, None),
-    ("DINING", "sensor.wn1820b_temperature_7", "sensor.wn1820b_humidity_7", None, None),
-    ("KITCHEN", "sensor.wn1820b_temperature_2", "sensor.wn1820b_humidity_2", None, None),
-    ("SUNROOM", "sensor.wn1820b_indoor_temperature", "sensor.wn1820b_indoor_humidity", None, None),
-    ("UP BATH", "sensor.wn1820b_temperature_6", "sensor.wn1820b_humidity_6", None, None),
-    ("SE GUEST", "sensor.wn1820b_temperature_1", "sensor.wn1820b_humidity_1", None, None),
-    ("SW GUEST", "sensor.wn1820b_temperature_5", "sensor.wn1820b_humidity_5", None, None),
     ("ATTIC", "sensor.wn1820b_temperature_3", "sensor.wn1820b_humidity_3", None, None),
     ("MASTER BED", "sensor.master_bedroom_aqm_temperature_clean", "sensor.master_bedroom_aqm_humidity_clean", "master_air", None),
-    ("LIVING RM", "sensor.living_room_temperature", "sensor.living_room_humidity", "pm", "sensor.living_room_aqm_pm25"),
-    ("OFFICE", "sensor.office_aqm_temperature", "sensor.office_aqm_humidity", "pm", "sensor.office_aqm_pm25"),
+    ("SW GUEST", "sensor.wn1820b_temperature_5", "sensor.wn1820b_humidity_5", None, None),
+    ("SE GUEST", "sensor.wn1820b_temperature_1", "sensor.wn1820b_humidity_1", None, None),
+    ("UP BATH", "sensor.wn1820b_temperature_6", "sensor.wn1820b_humidity_6", None, None),
     ("GARAGE", "sensor.wn1820b_temperature_4", "sensor.wn1820b_humidity_4", None, None),
+    ("BASEMENT", "sensor.wn1820b_temperature_8", "sensor.wn1820b_humidity_8", None, None),
+    ("LIVING RM", "sensor.living_room_temperature", "sensor.living_room_humidity", "pm", "sensor.living_room_aqm_pm25"),
+    ("DINING", "sensor.wn1820b_temperature_7", "sensor.wn1820b_humidity_7", None, None),
+    ("KITCHEN", "sensor.wn1820b_temperature_2", "sensor.wn1820b_humidity_2", None, None),
+    ("OFFICE", "sensor.office_aqm_temperature", "sensor.office_aqm_humidity", "pm", "sensor.office_aqm_pm25"),
+    ("SUNROOM", "sensor.wn1820b_indoor_temperature", "sensor.wn1820b_indoor_humidity", None, None),
+)
+
+# Optional CO2 sensors per dense room, shown next to PM2.5 when the room has both.
+# Only rooms with a real CO2 sensor are listed (master bedroom is handled by master_air).
+DENSE_ROOM_CO2: dict[str, tuple[str, ...]] = {}
+
+# Days shown on the d1 Gas Furnace Use chart.
+FURNACE_CHART_DAYS = 14
+
+# Indoor motion sensors shown as small state blocks on d1 (camera motion excluded).
+MOTION_SENSORS: tuple[tuple[str, tuple[str, str]], ...] = (
+    ("binary_sensor.contact_sensor_b9bc", ("FRONT", "DOOR")),
+    ("binary_sensor.contact_sensor_be8c", ("OFFICE", "DOOR")),
+    ("binary_sensor.contact_sensor_2663", ("SUNRM", "DOOR")),
+    ("binary_sensor.contact_sensor_25b2", ("KITCH", "DOOR")),
+    ("binary_sensor.living_room_front_window_motion", ("LR", "FRONT")),
+    ("binary_sensor.living_room_back_window_motion", ("LR", "BACK")),
+    ("binary_sensor.dining_room_dining_room_window_back_motion", ("DINING", "BACK WIN")),
+    ("binary_sensor.kitchen_coffee_station_window_motion", ("COFFEE", "WINDOW")),
+    ("binary_sensor.ales_office_presence_motion", ("ALE'S", "OFFICE")),
+    ("binary_sensor.living_room_motion", ("LIVING", "ROOM")),
+    ("binary_sensor.justin_s_office_window_motion", ("OFFICE", "WINDOW")),
 )
 
 # 8-tile electrics grid (4 cols x 2 rows)
@@ -79,51 +104,56 @@ class ClientProfile:
 PROFILES: dict[str, ClientProfile] = {
     "ale-office": ClientProfile(
         profile="ale-office",
-        home_page="g1",
-        # Ale's attic has one TV: rotate calendar today -> week -> agenda -> cameras -> Trello locally.
-        # d1 (House Systems) stays available via goto / the switch endpoint but is not rotated.
+        home_page="c1",
+        # Ale's attic: interlace one camera, one Trello, one calendar, then House Systems.
+        # d1 repeats because the client rotates the page list in order.
         pages=(
-            {"id": "g2", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "c2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "g2", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "d1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "c2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
+            {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "d1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "d1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "a1", "dwell_s": 30, "enabled": True, "rotate": False},
             {"id": "h1", "dwell_s": 30, "enabled": True, "rotate": False},
         ),
         min_font_px=16,
         max_streams=1,
     ),
-    # Left office TV: family display. Calendar today, week, agenda, Trello list, Trello board.
-    # Cameras are left out here; House Systems (d1) is not rotated.
+    # Left office TV: Trello and calendar only. Cameras c1/c2 moved to the right office TV
+    # (Dec 19, 2026); they stay enabled here but do not rotate. No House Systems.
     "tv-left": ClientProfile(
         profile="tv-left",
-        home_page="g2",
+        home_page="t1",
         pages=(
+            {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": False},
+            {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g2", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "c2", "dwell_s": 25, "enabled": True, "rotate": False},
+            {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": False},
             {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
         ),
         min_font_px=16,
         max_streams=1,
     ),
+    # Right office TV: House Systems (d1) alternating with Driveway (c1) and Back Deck (c2).
+    # No calendar or Trello in rotation.
     "tv-right": ClientProfile(
         profile="tv-right",
         home_page="d1",
         pages=(
-            {"id": "d1", "dwell_s": 45, "enabled": True},
-            {"id": "c1", "dwell_s": 30, "enabled": True},
-            {"id": "g1", "dwell_s": 30, "enabled": True},
-            {"id": "t1", "dwell_s": 30, "enabled": True},
-            {"id": "h1", "dwell_s": 30, "enabled": True},
-            {"id": "a1", "dwell_s": 30, "enabled": True},
+            {"id": "d1", "dwell_s": 45, "enabled": True, "rotate": True},
+            {"id": "c1", "dwell_s": 30, "enabled": True, "rotate": True},
+            {"id": "d1", "dwell_s": 45, "enabled": True, "rotate": True},
+            {"id": "c2", "dwell_s": 30, "enabled": True, "rotate": True},
+            {"id": "h1", "dwell_s": 30, "enabled": True, "rotate": False},
+            {"id": "a1", "dwell_s": 30, "enabled": True, "rotate": False},
         ),
         min_font_px=16,
         max_streams=1,
@@ -132,7 +162,14 @@ PROFILES: dict[str, ClientProfile] = {
 
 
 def get_profile(client_id: str) -> ClientProfile:
-    return PROFILES.get(client_id, PROFILES["ale-office"])
+    base = PROFILES.get(client_id, PROFILES["ale-office"])
+    # Rotation settings file (web configurator) overrides a known screen's page list.
+    if client_id in PROFILES:
+        from . import rotations
+        pages = rotations.pages_for(client_id)
+        if pages is not None:
+            return dataclasses.replace(base, pages=tuple(pages))
+    return base
 
 
 def rotation_page_ids(prof: ClientProfile) -> list[str]:
@@ -353,6 +390,7 @@ def build_page_d1(
     })
 
     # 2. Top band: 12 Room Temp / RH / Sparkline tiles (6 cols x 2 rows, y=2..12)
+    house_max_rh = store.get_float("sensor.hvac_house_max_rh")
     for idx, (label, t_eid, rh_eid, sub_kind, sub_eid) in enumerate(DENSE_ROOMS):
         col = idx % 6
         row = idx // 6
@@ -393,6 +431,17 @@ def build_page_d1(
                 elif sub_kind == "pm":
                     sub_txt = f"PM {round(sv)}ug"
                     sub_col = "red" if sv >= 35 else ("amber" if sv >= 15 else "green")
+                    co2v = None
+                    for ce in DENSE_ROOM_CO2.get(label, ()):
+                        co2v = store.get_float(ce)
+                        if co2v is not None:
+                            break
+                    if co2v is not None:
+                        sub_txt = f"PM{round(sv)} CO2 {round(co2v)}"
+                        if co2v >= 1200:
+                            sub_col = "red"
+                        elif co2v >= 900 and sub_col == "green":
+                            sub_col = "amber"
 
         pts = store.spark_compact(t_eid, buckets=32)
         if sub_kind == "master_air" and not any(v is not None for v in pts):
@@ -411,6 +460,7 @@ def build_page_d1(
             "color2": "amber" if (rh is not None and (rh < 30 or rh > 65)) else "cyan",
             "points": pts,
             "spark_color": "amber",
+            "rh_gauge": {"value": rh, "bug": house_max_rh, "min": 0, "max": 80},
             "border": "dim",
             "ts": store.last_event_ts or now,
             "stale_after_s": 900,
@@ -508,26 +558,25 @@ def build_page_d1(
         "stale": stale_ha,
     })
 
-    co2 = store.get_float("sensor.master_bedroom_aqm_co2_clean")
-    pm_m = store.get_float("sensor.core_600s_series_pm2_5")
-    pm_o = store.get_float("sensor.office_aqm_pm25")
+    motion_items = []
+    for m_eid, m_lines in MOTION_SENSORS:
+        m_st = store.get(m_eid)
+        ms = (m_st.state or "").lower() if m_st else "unknown"
+        state = "motion" if ms == "on" else ("clear" if ms == "off" else "unknown")
+        motion_items.append({"lines": list(m_lines), "state": state})
     widgets.append({
-        "id": "st_aqm",
-        "type": "tile",
+        "id": "st_motion",
+        "type": "motiongrid",
         "rect": [18, 20, 6, 5],
-        "label": "MSTR CO2",
-        "sub": f"PM {round(pm_m) if pm_m is not None else '-'}/{round(pm_o) if pm_o is not None else '-'}ug",
-        "sub_color": "green" if ((pm_m or 0) < 15 and (pm_o or 0) < 15) else "amber",
-        "val": f"{round(co2)}" if co2 is not None else "--",
-        "unit": "ppm",
-        "color": "green" if (co2 is not None and co2 < 900) else ("amber" if co2 is not None else "gray"),
-        "border": "dim",
+        "title": "MOTION",
+        "cols": 3,
+        "items": motion_items,
         "ts": store.last_event_ts or now,
         "stale_after_s": 900,
-        "stale": stale_ha or (co2 is None),
+        "stale": stale_ha,
     })
 
-    # 5. Bottom-right top: Gas Furnace Use 7-day bar chart (x=24..48, y=12..19)
+    # 5. Bottom-right top: Gas Furnace Use daily bar chart (14 days) (x=24..48, y=12..19)
     from datetime import timedelta
     tz_f = ZoneInfo(tz_name)
     today_dt = datetime.fromtimestamp(now, tz=tz_f).date()
@@ -536,7 +585,8 @@ def build_page_d1(
     if today_h is not None:
         f_map[today_dt.isoformat()] = max(f_map.get(today_dt.isoformat(), 0.0), today_h)
     bars = []
-    for offset in range(6, -1, -1):
+    # 14 days (was 7) so the bars are about twice as dense. Justin, Dec 20, 2026.
+    for offset in range(FURNACE_CHART_DAYS - 1, -1, -1):
         d = today_dt - timedelta(days=offset)
         ds = d.isoformat()
         hrs = f_map.get(ds, 0.0)
@@ -546,7 +596,7 @@ def build_page_d1(
             "c": "amber" if hrs >= 4.0 else "cyan",
         })
     today_h = store.get_float("sensor.hvac_furnace_heating_today")
-    title_f = f"GAS FURNACE USE (7D · TODAY {today_h:.1f}H)" if today_h is not None else "GAS FURNACE USE (7D HRS)"
+    title_f = f"GAS FURNACE USE ({FURNACE_CHART_DAYS}D · TODAY {today_h:.1f}H)" if today_h is not None else f"GAS FURNACE USE ({FURNACE_CHART_DAYS}D HRS)"
     widgets.append({
         "id": "furnace_chart",
         "type": "barchart",
@@ -603,6 +653,44 @@ def build_page_d1(
     })
 
     return "HOUSE SYSTEMS", widgets
+
+
+def _detections_table(cam_key: str, tz_name: str, now: int) -> dict:
+    """Side panel on c1/c2: this camera's smart detections, grouped, newest first, paged."""
+    from . import detections as det
+    store = det.STORE
+    rows_out: list[dict] = []
+    title = "DETECTIONS · 24H"
+    if store is None or not store.loaded.get(cam_key, False):
+        rows_out.append({"cells": {"ln": {"t": "LOADING", "c": "gray"}}})
+    else:
+        rows = store.grouped_rows(cam_key, now)
+        page_rows, idx, pages = det.page_slice(rows, now)
+        if pages > 1:
+            title = f"DETECTIONS · 24H · {idx + 1}/{pages}"
+        if not rows:
+            rows_out.append({"cells": {"ln": {"t": "NONE", "c": "gray"}}})
+        for ts, etype, count in page_rows:
+            label = det.TYPE_LABEL.get(etype, etype.upper())
+            if count > 1:
+                label = f"{label} ({count})"
+            color = det.TYPE_COLOR.get(etype, "white")
+            when = det.fmt_time(ts, tz_name, now)
+            rows_out.append({"cells": {"ln": {"t": f"{when}  {label}", "c": color}}})
+    return {
+        "id": "cam_roster",
+        "type": "table",
+        "rect": [34, 3, 13, 11],
+        "title": title,
+        "columns": [
+            {"key": "ln", "title": "NEWEST FIRST", "chars": 25, "align": "left"},
+        ],
+        "rows": rows_out,
+        "row_h": 40,
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    }
 
 
 def build_page_c1(
@@ -666,28 +754,11 @@ def build_page_c1(
             "stale": False,
         })
 
-    # Right sidebar: Camera roster table
-    rows = []
-    for cid, cname in PROTECT_ROSTER:
-        if cid in cam_map:
-            rows.append({"cells": {"cam": {"t": cname, "c": "white"}, "st": {"t": "LIVE 720P", "c": "green"}}})
-        else:
-            rows.append({"cells": {"cam": {"t": cname, "c": "gray"}, "st": {"t": "NO ALIAS", "c": "amber"}}})
-    widgets.append({
-        "id": "cam_roster",
-        "type": "table",
-        "rect": [34, 3, 13, 11],
-        "title": "PROTECT FEEDS",
-        "columns": [
-            {"key": "cam", "title": "CAMERA", "chars": 11, "align": "left"},
-            {"key": "st", "title": "STATUS", "chars": 9, "align": "right"},
-        ],
-        "rows": rows,
-        "row_h": 42,
-        "ts": now,
-        "stale_after_s": 600,
-        "stale": False,
-    })
+    # Right sidebar: detections for the camera on screen (replaces the PROTECT FEEDS roster).
+    # Justin, Dec 20, 2026: smart detections only, repeats within 2 min grouped with count in
+    # parentheses, newest first, paging every 10 s.
+    cam_key = primary.cam_id.lower() if primary else (primary_id or "driveway").lower()
+    widgets.append(_detections_table(cam_key, tz_name, now))
 
     # Security annunciators on right sidebar
     widgets.append(_alarm_annunciator(store, "cam_alarm", [34, 14, 13, 3], now))
@@ -698,9 +769,9 @@ def build_page_c1(
         "id": "cam_note",
         "type": "label",
         "rect": [1, 22, 46, 2],
-        "text": ("DIRECT PROTECT RTSP · 1280x720 HEVC SOFTWARE DECODE · NO HA MIDDLEMAN"
+        "text": ("DIRECT PROTECT RTSP · 1280x720 HEVC SOFTWARE DECODE"
                  if primary and getattr(primary, "codec", "h264") in ("hevc", "h265")
-                 else "DIRECT PROTECT RTSP · 1280x720 H264 V4L2M2M · NO HA MIDDLEMAN"),
+                 else "DIRECT PROTECT RTSP · 1280x720 H264 V4L2M2M"),
         "size": "compact",
         "color": "cyan",
         "align": "left",
@@ -1241,6 +1312,61 @@ def _day_slices(cal: CalendarStore, tz: ZoneInfo, days: list) -> tuple[dict, dic
     return timed, allday
 
 
+# Week view: the same item on more than one calendar (same title and time) is
+# drawn once as a gray block with owner tags ("who"), like the Trello chips.
+SHARED_COLOR: tuple[int, int, int] = (200, 200, 200)
+OWNER_TAGS: dict[str, tuple[str, tuple[int, int, int]]] = {
+    "ale": ("ALE", CAL_COLUMNS[0][1]),
+    "justin": ("JUSTIN", CAL_COLUMNS[2][1]),
+    "personal": ("JUSTIN", CAL_COLUMNS[2][1]),
+    "justin braun - personal": ("JUSTIN", CAL_COLUMNS[2][1]),
+    "ripple": ("RIPPLE", CAL_COLUMNS[3][1]),
+    "chartercaptain": ("CHARTERCAPTAIN", CAL_COLUMNS[1][1]),
+    "charters": ("CHARTERCAPTAIN", CAL_COLUMNS[1][1]),
+}
+OWNER_ORDER = ("ALE", "JUSTIN", "CHARTERCAPTAIN", "RIPPLE")
+
+
+def _owner_tag(label: str) -> tuple[str, tuple[int, int, int]]:
+    key = (label or "").strip().lower()
+    if key in OWNER_TAGS:
+        return OWNER_TAGS[key]
+    if "holiday" in key:
+        return ("HOLIDAY", HOLIDAY_COLOR)
+    return ((label or "").strip().upper(), OTHER_COLOR)
+
+
+def _norm_title(title: str) -> str:
+    return " ".join((title or "").lower().replace("\u2013", "-").split())
+
+
+def _merge_shared_week_events(day_events: list[dict], di: int) -> list[dict]:
+    groups: list[dict] = []
+    for e in day_events:
+        key = (_norm_title(e["title"]), e["start_min"], e["end_min"])
+        g = next((g for g in groups if g["key"] == key), None)
+        if g is None:
+            g = {"key": key, "items": []}
+            groups.append(g)
+        g["items"].append(e)
+    items: list[dict] = []
+    for g in groups:
+        e = dict(g["items"][0])
+        e["col"] = di
+        e.pop("time", None)
+        owners: list[dict] = []
+        for it in g["items"]:
+            name, color = _owner_tag(it["label"])
+            if name not in [o["label"] for o in owners]:
+                owners.append({"label": name, "color": list(color)})
+        owners.sort(key=lambda o: OWNER_ORDER.index(o["label"]) if o["label"] in OWNER_ORDER else 9)
+        if len(owners) > 1:
+            e["who"] = owners
+            e["color"] = list(SHARED_COLOR)
+        items.append(e)
+    return items
+
+
 def _cal_footer_right(cal: CalendarStore | None, now: int, tz_name: str) -> str:
     if not cal or not cal.configured:
         return "CALENDAR UNAVAILABLE"
@@ -1310,12 +1436,7 @@ def _build_calgrid_page(mode: str, cal: CalendarStore | None, tz_name: str) -> t
                     cols[ci]["allday_note"] = "ALL DAY: " + ", ".join(notes[ci])
         else:
             for di in range(7):
-                items = []
-                for e in timed[di]:
-                    e = dict(e)
-                    e["col"] = di
-                    e.pop("time", None)
-                    items.append(e)
+                items = _merge_shared_week_events(timed[di], di)
                 _assign_lanes(items)
                 widget["events"].extend(items)
                 seen: set[tuple[str, str]] = set()
@@ -1514,6 +1635,10 @@ def build_page(
         return build_page_a1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "h1":
         return build_page_h1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "row":
+        # Rowing preview slide (attic).
+        from .rowing import build_page_row
+        return build_page_row(store, client_id, tz_name, cameras, cal, trello, 1, 1)
     raise KeyError(f"Unknown page_id: {page_id}")
 
 

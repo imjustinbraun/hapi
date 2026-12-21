@@ -79,7 +79,7 @@ class TestPages(unittest.TestCase):
         self.assertEqual(t_g, "CALENDAR")
         self.assertEqual(t_t, "TRELLO TASKS")
         self.assertTrue(any(w["id"] == "cal_unavail" for w in w_g))
-        self.assertTrue(any(w.get("message") == "TRELLO UNAVAILABLE" for w in w_t))
+        self.assertTrue(any(w["id"] == "trl_unavail" for w in w_t))
 
     def test_diff_widgets_produces_minimal_patch(self) -> None:
         store = self._make_store()

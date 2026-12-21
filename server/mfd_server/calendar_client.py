@@ -142,6 +142,11 @@ class CalendarStore:
         )
 
 
+    def _aire_path(self) -> Path | None:
+        if not self.snapshot_path:
+            return None
+        return Path(self.snapshot_path).with_name("calendar-aire.json")
+
     def _extra_path(self) -> Path | None:
         if not self.snapshot_path:
             return None
@@ -160,6 +165,9 @@ class CalendarStore:
         extra_p = self._extra_path()
         if extra_p is not None and extra_p.is_file():
             mtime += extra_p.stat().st_mtime
+        aire_p = self._aire_path()
+        if aire_p is not None and aire_p.is_file():
+            mtime += aire_p.stat().st_mtime
         if mtime == self._snap_mtime:
             return
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -190,6 +198,28 @@ class CalendarStore:
                     log.info("Calendar supplement merged: %d events", added)
             except Exception as exc:
                 log.warning("Calendar supplement load failed: %s", exc)
+        # Ale's AIRE schedule (added Dec 20, 2026 at Justin's request), written by
+        # mfd-aire-refresh.timer to calendar-aire.json next to the snapshot. Every event
+        # there is shown as Ale's. An event already on Ale's calendar at the same start
+        # with the same title is skipped so it is not drawn twice.
+        if aire_p is not None and aire_p.is_file():
+            try:
+                import json as _json
+                adata = _json.loads(aire_p.read_text(encoding="utf-8"))
+                seen = {(e.start_ts, e.summary.strip().lower()) for e in out if e.calendar.strip().lower() == "ale"}
+                added = 0
+                for ev in adata.get("events", []):
+                    parsed = self._parse_snapshot_event(dict(ev, calendar="Ale"), tz)
+                    if parsed is None:
+                        continue
+                    if (parsed.start_ts, parsed.summary.strip().lower()) in seen:
+                        continue
+                    out.append(parsed)
+                    added += 1
+                if added:
+                    log.info("Ale AIRE calendar merged: %d events", added)
+            except Exception as exc:
+                log.warning("Ale AIRE calendar load failed: %s", exc)
         out.sort(key=lambda e: (e.start_ts, not e.all_day, e.summary))
         self.events = out
         gen = str(data.get("generated_at", ""))

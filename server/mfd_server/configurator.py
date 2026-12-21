@@ -1,0 +1,173 @@
+from __future__ import annotations
+
+"""Web configurator for the MFD display rotations (home network / Tailscale only).
+
+GET  /configurator            the editor page
+GET  /configurator/api/rotations   current rotations, page catalog, client status
+POST /configurator/api/rotations   {"screen": ..., "rotation": [{"id","dwell_s"}, ...]}
+                                   or {"screen": ..., "reset": true}
+
+Access: only clients on loopback, private LAN ranges, or the Tailscale range.
+Requests are refused if the Host header is not an IP literal or a local name
+(blocks DNS rebinding), and API calls must carry the X-MFD-Configurator header
+and, when a browser sends Origin, a same-origin Origin (blocks cross-site posts).
+"""
+
+import ipaddress
+import json
+import logging
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from aiohttp import web
+
+from . import rotations as rot
+
+log = logging.getLogger("mfd.configurator")
+
+HEADER = "X-MFD-Configurator"
+MAX_BODY = 64 * 1024
+
+_ALLOWED_NETS = [ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "100.64.0.0/10",            # Tailscale (CGNAT range)
+    "::1/128", "fc00::/7", "fe80::/10",
+)]
+_LOCAL_SUFFIXES = (".local", ".lan", ".home", ".home.arpa", ".ts.net", ".internal")
+
+_HTML_PATH = Path(__file__).with_name("configurator.html")
+
+
+def _client_ip(request: web.Request):
+    peer = request.remote
+    if not peer:
+        return None
+    try:
+        ip = ipaddress.ip_address(peer.split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return ip
+
+
+def _ip_allowed(request: web.Request) -> bool:
+    ip = _client_ip(request)
+    return ip is not None and any(ip in n for n in _ALLOWED_NETS)
+
+
+def _host_allowed(request: web.Request) -> bool:
+    host = request.host or ""
+    name = host
+    if name.startswith("["):
+        name = name[1:].split("]", 1)[0]
+    elif name.count(":") == 1:
+        name = name.rsplit(":", 1)[0]
+    name = name.lower().rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        pass
+    return name == "localhost" or ("." not in name) or name.endswith(_LOCAL_SUFFIXES)
+
+
+def _origin_ok(request: web.Request) -> bool:
+    origin = request.headers.get("Origin")
+    if origin is None:
+        return True
+    try:
+        o = urlsplit(origin)
+    except ValueError:
+        return False
+    return o.scheme in ("http", "https") and o.netloc.lower() == (request.host or "").lower()
+
+
+@web.middleware
+async def configurator_guard(request: web.Request, handler):
+    if not request.path.startswith("/configurator"):
+        return await handler(request)
+    if not _ip_allowed(request) or not _host_allowed(request):
+        log.warning("Configurator refused for %s (host %r)", request.remote, request.host)
+        return web.Response(status=403, text="forbidden\n")
+    if request.path.startswith("/configurator/api/"):
+        if request.headers.get(HEADER) != "1" or not _origin_ok(request):
+            return web.json_response({"error": "forbidden"}, status=403)
+    resp = await handler(request)
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+def _screen_state(server, screen: str) -> dict:
+    pages = rot.current_pages(screen)
+    sess = server.clients.get(screen)
+    connected = bool(sess and not sess.ws.closed)
+    return {
+        "id": screen,
+        "name": rot.SCREENS[screen],
+        "source": rot.source_for(screen),
+        "rotation": rot.rotation_of(pages),
+        "inactive": rot.inactive_of(pages),
+        "default_rotation": rot.rotation_of(rot.default_pages(screen)),
+        "connected": connected,
+        "current_page": (sess.last_status.get("page_id") or sess.current_page) if connected else None,
+        "sent_rotation": list(sess.sent_rotation) if connected else None,
+    }
+
+
+def _all_state(server) -> dict:
+    return {
+        "screens": [_screen_state(server, s) for s in rot.SCREENS],
+        "pages": [{"id": pid, "name": name} for pid, name in rot.PAGE_NAMES.items()],
+        "dwell_min_s": rot.DWELL_MIN_S,
+        "dwell_max_s": rot.DWELL_MAX_S,
+        "max_entries": rot.MAX_ROTATION_ENTRIES,
+    }
+
+
+def setup_configurator(app: web.Application, server) -> None:
+    async def page(request: web.Request) -> web.Response:
+        return web.Response(text=_HTML_PATH.read_text(encoding="utf-8"), content_type="text/html", charset="utf-8")
+
+    async def redirect(request: web.Request) -> web.Response:
+        raise web.HTTPFound("/configurator/")
+
+    async def get_rotations(request: web.Request) -> web.Response:
+        return web.json_response(_all_state(server))
+
+    async def post_rotations(request: web.Request) -> web.Response:
+        if request.content_length and request.content_length > MAX_BODY:
+            return web.json_response({"error": "request too large"}, status=413)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return web.json_response({"error": "body must be JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        screen = body.get("screen")
+        if screen not in rot.SCREENS:
+            return web.json_response({"error": f"unknown screen {screen!r}"}, status=400)
+        try:
+            if body.get("reset") is True:
+                rot.reset_screen(screen)
+            else:
+                pages = rot.build_pages_from_rotation(screen, body.get("rotation"), rot.current_pages(screen))
+                rot.save_screen(screen, pages)
+        except rot.RotationError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except OSError as exc:
+            log.error("Saving rotations failed: %s", exc)
+            return web.json_response({"error": "could not write settings file"}, status=500)
+        pushed = await server.apply_rotations()
+        out = _all_state(server)
+        out["applied_to"] = pushed
+        return web.json_response(out)
+
+    app.middlewares.append(configurator_guard)
+    app.router.add_get("/configurator", redirect)
+    app.router.add_get("/configurator/", page)
+    app.router.add_get("/configurator/api/rotations", get_rotations)
+    app.router.add_post("/configurator/api/rotations", post_rotations)

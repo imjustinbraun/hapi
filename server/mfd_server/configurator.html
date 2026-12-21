@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MFD Display Rotations</title>
+<style>
+  :root { --bg:#05080a; --panel:#0b1418; --line:#1d3a44; --cyan:#3fd8e8; --green:#4be07a; --amber:#f0b43c; --red:#f05a4a; --text:#cfe8ee; --dim:#6f909a; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; color:var(--cyan); letter-spacing:2px; }
+  header .sub { color:var(--dim); font-size:13px; }
+  main { padding:16px 20px; display:grid; gap:18px; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:12px 14px; }
+  section h2 { margin:0; font-size:16px; color:var(--green); letter-spacing:1px; }
+  .meta { color:var(--dim); font-size:12px; margin:2px 0 10px; }
+  table { width:100%; border-collapse:collapse; }
+  th { text-align:left; color:var(--dim); font-weight:normal; font-size:12px; padding:2px 4px; }
+  td { padding:3px 4px; vertical-align:middle; }
+  td.btn { white-space:nowrap; }
+  td.n { color:var(--dim); width:26px; text-align:right; }
+  select, input[type=number] { background:#020506; color:var(--text); border:1px solid var(--line); border-radius:3px; padding:4px 6px; font:inherit; }
+  select { width:100%; min-width:190px; }
+  input[type=number] { width:72px; }
+  button { background:#0d2027; color:var(--cyan); border:1px solid #245664; border-radius:3px; padding:4px 9px; font:inherit; cursor:pointer; }
+  button:hover { background:#13303a; }
+  button:disabled { opacity:.35; cursor:default; }
+  button.primary { color:#04120a; background:var(--green); border-color:var(--green); font-weight:bold; }
+  button.danger { color:var(--red); }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center; }
+  .msg { font-size:13px; min-height:18px; margin-top:8px; }
+  .msg.ok { color:var(--green); } .msg.err { color:var(--red); } .msg.warn { color:var(--amber); }
+  .inactive { color:var(--dim); font-size:12px; margin-top:8px; }
+  .dirty { color:var(--amber); font-size:12px; }
+  footer { padding:10px 20px 24px; color:var(--dim); font-size:12px; }
+  .cycle { color:var(--dim); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>MFD DISPLAY ROTATIONS</h1>
+  <span class="sub">Choose which views each TV shows, their order, and how long each stays up (5 to 600 seconds). Saved changes reach the TV within a few seconds.</span>
+</header>
+<main id="screens">Loading…</main>
+<footer>
+  Pages marked as not rotating are kept available on that screen but are not part of its cycle.
+  The rowing preview slide on Ale's office TV is added automatically before scheduled rows.
+  This page is only reachable from the home network and Tailscale.
+</footer>
+<script>
+const state = { data: null, edits: {} };
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v; else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "disabled") e.disabled = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k);
+  return e;
+}
+
+async function api(method, body) {
+  const opts = { method, headers: { "X-MFD-Configurator": "1" }, cache: "no-store" };
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch("api/rotations", opts);
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+function pageName(id) {
+  const p = (state.data.pages || []).find(p => p.id === id);
+  return p ? p.name : id;
+}
+
+function fmtCycle(rot) {
+  const t = rot.reduce((a, r) => a + Number(r.dwell_s || 0), 0);
+  return rot.length + (rot.length === 1 ? " view" : " views") + ", full cycle " + Math.floor(t / 60) + "m " + (t % 60) + "s";
+}
+
+function render() {
+  const main = document.getElementById("screens");
+  main.replaceChildren();
+  for (const s of state.data.screens) main.append(renderScreen(s));
+}
+
+function renderScreen(s) {
+  const edit = state.edits[s.id] || (state.edits[s.id] = { rotation: s.rotation.map(r => ({ ...r })), dirty: false, msg: null });
+  const rot = edit.rotation;
+  const sec = el("section");
+  sec.append(el("h2", {}, s.name.toUpperCase()));
+  const status = (s.connected ? "connected, showing " + (s.current_page || "?") : "not connected") +
+    " · source: " + s.source + (s.connected && s.sent_rotation ? " · TV rotation: " + s.sent_rotation.join(" ") : "");
+  sec.append(el("div", { class: "meta" }, s.id + " · " + status));
+
+  const table = el("table");
+  table.append(el("tr", {}, el("th"), el("th", {}, "#"), el("th", {}, "View"), el("th", {}, "Seconds"), el("th", {}, "Order"), el("th")));
+  rot.forEach((r, i) => {
+    const sel = el("select", { onchange: (ev) => { r.id = ev.target.value; markDirty(s.id); } });
+    for (const p of state.data.pages) sel.append(el("option", { value: p.id }, p.name + " (" + p.id + ")"));
+    sel.value = r.id;
+    const num = el("input", { type: "number", min: String(state.data.dwell_min_s), max: String(state.data.dwell_max_s), step: "1", value: String(r.dwell_s),
+      oninput: (ev) => { r.dwell_s = ev.target.value === "" ? "" : Number(ev.target.value); markDirty(s.id, false); } });
+    const up = el("button", { title: "Move up", disabled: i === 0, onclick: () => { [rot[i - 1], rot[i]] = [rot[i], rot[i - 1]]; markDirty(s.id); rerender(); } }, "▲");
+    const down = el("button", { title: "Move down", disabled: i === rot.length - 1, onclick: () => { [rot[i + 1], rot[i]] = [rot[i], rot[i + 1]]; markDirty(s.id); rerender(); } }, "▼");
+    const dup = el("button", { title: "Duplicate this view below", onclick: () => { rot.splice(i + 1, 0, { ...r }); markDirty(s.id); rerender(); } }, "+");
+    const del = el("button", { class: "danger", title: "Remove", disabled: rot.length <= 1, onclick: () => { rot.splice(i, 1); markDirty(s.id); rerender(); } }, "✕");
+    table.append(el("tr", {}, el("td"), el("td", { class: "n" }, String(i + 1)), el("td", {}, sel), el("td", {}, num),
+      el("td", { class: "btn" }, up, " ", down), el("td", { class: "btn" }, dup, " ", del)));
+  });
+  sec.append(table);
+  sec.append(el("div", { class: "cycle" }, fmtCycle(rot.map(r => ({ ...r, dwell_s: Number(r.dwell_s) || 0 })))));
+
+  if (s.inactive && s.inactive.length) {
+    sec.append(el("div", { class: "inactive" }, "Available but not rotating: " +
+      s.inactive.map(p => pageName(p.id) + " (" + p.id + ")" + (p.enabled ? "" : ", disabled")).join(", ")));
+  }
+  if (s.id === "ale-office") {
+    sec.append(el("div", { class: "inactive" }, "Rowing preview (row) is added automatically before scheduled rows."));
+  }
+
+  const addSel = el("select", { style: "width:auto" });
+  for (const p of state.data.pages) addSel.append(el("option", { value: p.id }, p.name + " (" + p.id + ")"));
+  const actions = el("div", { class: "actions" },
+    addSel,
+    el("button", { onclick: () => { rot.push({ id: addSel.value, dwell_s: 25 }); markDirty(s.id); rerender(); } }, "Add view"),
+    el("button", { class: "primary", onclick: () => save(s.id) }, "Save"),
+    el("button", { onclick: () => { delete state.edits[s.id]; rerender(); } }, "Undo edits"),
+    el("button", { onclick: () => resetDefault(s.id) }, "Restore original rotation"),
+    el("span", { class: "dirty", id: "dirty-" + s.id }, edit.dirty ? "unsaved changes" : ""));
+  sec.append(actions);
+  const m = el("div", { class: "msg" + (edit.msg ? " " + edit.msg.kind : "") }, edit.msg ? edit.msg.text : "");
+  sec.append(m);
+  return sec;
+}
+
+function markDirty(id, redraw) {
+  const e = state.edits[id];
+  e.dirty = true; e.msg = null;
+  const d = document.getElementById("dirty-" + id);
+  if (d) d.textContent = "unsaved changes";
+}
+
+function rerender() {
+  // keep unsaved edits of other screens
+  render();
+}
+
+function validateLocal(rot) {
+  if (!rot.length) return "A screen needs at least one view.";
+  for (let i = 0; i < rot.length; i++) {
+    const d = Number(rot[i].dwell_s);
+    if (!Number.isInteger(d) || d < state.data.dwell_min_s || d > state.data.dwell_max_s)
+      return "Row " + (i + 1) + ": seconds must be a whole number from " + state.data.dwell_min_s + " to " + state.data.dwell_max_s + ".";
+  }
+  return null;
+}
+
+async function save(id) {
+  const e = state.edits[id];
+  const err = validateLocal(e.rotation);
+  if (err) { e.msg = { kind: "err", text: err }; render(); return; }
+  try {
+    const res = await api("POST", { screen: id, rotation: e.rotation.map(r => ({ id: r.id, dwell_s: Number(r.dwell_s) })) });
+    state.data = res;
+    delete state.edits[id];
+    render();
+    state.edits[id].msg = { kind: "ok", text: "Saved. The TV picks this up within a few seconds." };
+    render();
+    setTimeout(refresh, 6000);
+  } catch (ex) {
+    e.msg = { kind: "err", text: "Not saved: " + ex.message };
+    render();
+  }
+}
+
+async function resetDefault(id) {
+  if (!confirm("Restore the original rotation for this screen?")) return;
+  try {
+    const res = await api("POST", { screen: id, reset: true });
+    state.data = res;
+    delete state.edits[id];
+    render();
+    state.edits[id].msg = { kind: "ok", text: "Original rotation restored." };
+    render();
+  } catch (ex) {
+    state.edits[id].msg = { kind: "err", text: "Not restored: " + ex.message };
+    render();
+  }
+}
+
+async function refresh() {
+  try {
+    const d = await api("GET");
+    state.data = d;
+    for (const s of d.screens) {
+      const e = state.edits[s.id];
+      if (!e || !e.dirty) delete state.edits[s.id];
+    }
+    render();
+  } catch (ex) {
+    if (!state.data) document.getElementById("screens").textContent = "Could not load: " + ex.message;
+  }
+}
+
+refresh();
+setInterval(() => { if (!Object.values(state.edits).some(e => e && e.dirty)) refresh(); }, 15000);
+</script>
+</body>
+</html>

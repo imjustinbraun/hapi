@@ -98,6 +98,18 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     "binary_sensor.contact_sensor_be8c_2",
     "binary_sensor.contact_sensor_2663_2",
     "binary_sensor.contact_sensor_25b2_2",
+    # Indoor motion sensors (d1 motion blocks)
+    "binary_sensor.contact_sensor_b9bc",
+    "binary_sensor.contact_sensor_be8c",
+    "binary_sensor.contact_sensor_2663",
+    "binary_sensor.contact_sensor_25b2",
+    "binary_sensor.living_room_front_window_motion",
+    "binary_sensor.living_room_back_window_motion",
+    "binary_sensor.dining_room_dining_room_window_back_motion",
+    "binary_sensor.kitchen_coffee_station_window_motion",
+    "binary_sensor.ales_office_presence_motion",
+    "binary_sensor.living_room_motion",
+    "binary_sensor.justin_s_office_window_motion",
 })
 
 HISTORY_ENTITIES: tuple[str, ...] = (
@@ -380,11 +392,11 @@ class HAStore:
         )
 
     async def _fetch_furnace_daily(self, tz_name: str) -> list[tuple[str, float]]:
-        """Daily furnace heating hours for the last 7 local days via recorder/statistics_during_period."""
+        """Daily furnace heating hours for the last 14 local days via recorder/statistics_during_period."""
         from zoneinfo import ZoneInfo
         tz = ZoneInfo(tz_name)
         now_local = datetime.now(tz)
-        start_local = (now_local - timedelta(days=8)).replace(hour=0, minute=0, second=0, microsecond=0)
+        start_local = (now_local - timedelta(days=15)).replace(hour=0, minute=0, second=0, microsecond=0)
         timeout = aiohttp.ClientTimeout(total=30)
         rows: list[dict] = []
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -421,7 +433,7 @@ class HAStore:
             by_hour[(dt.date().isoformat(), dt.hour)] = float(mx)
         today = now_local.date()
         out: list[tuple[str, float]] = []
-        for offset in range(6, -1, -1):
+        for offset in range(13, -1, -1):
             d = today - timedelta(days=offset)
             ds = d.isoformat()
             if offset == 0:
