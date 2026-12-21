@@ -34,6 +34,12 @@
   .inactive { color:var(--dim); font-size:12px; margin-top:8px; }
   .dirty { color:var(--amber); font-size:12px; }
   footer { padding:10px 20px 24px; color:var(--dim); font-size:12px; }
+  .mw { border-color:#5a2a26; }
+  .mw h2 { color:var(--red); }
+  .mw button.silence { color:#fff; background:#7a1f1a; border-color:var(--red); font-weight:bold; padding:8px 16px; }
+  .mw button.silence.on { background:#1f4d2c; border-color:var(--green); }
+  .lvl3 { color:var(--red); font-weight:bold; } .lvl2 { color:var(--amber); } .lvl1 { color:var(--cyan); }
+  .ovr { color:var(--dim); text-decoration:line-through; }
   .cycle { color:var(--dim); font-size:12px; }
 </style>
 </head>
@@ -42,6 +48,16 @@
   <h1>MFD DISPLAY ROTATIONS</h1>
   <span class="sub">Choose which views each TV shows, their order, and how long each stays up (5 to 600 seconds). Saved changes reach the TV within a few seconds.</span>
 </header>
+<section class="mw" id="mw">
+  <h2>MASTER WARNING (NOTIFICATIONS VIEW n1)</h2>
+  <div class="meta">Level 3 warnings flash red on the Notifications view. Silence stops the warning chime only; the rows keep flashing. Level 3 warnings cannot be dismissed: hiding one needs an override with a second confirmation, and it comes back if the condition clears and happens again.</div>
+  <div class="actions">
+    <button class="silence" id="mw-silence" onclick="toggleSilence()">MASTER WARNING SILENCE</button>
+    <span id="mw-state" class="meta"></span>
+  </div>
+  <table id="mw-items"></table>
+  <div class="msg" id="mw-msg"></div>
+</section>
 <main id="screens">Loading…</main>
 <footer>
   Pages marked as not rotating are kept available on that screen but are not part of its cycle.
@@ -205,6 +221,77 @@ async function refresh() {
     if (!state.data) document.getElementById("screens").textContent = "Could not load: " + ex.message;
   }
 }
+
+const mw = { data: null, msg: null };
+
+async function napi(method, body) {
+  const opts = { method, headers: { "X-MFD-Configurator": "1" }, cache: "no-store" };
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch("api/notifications", opts);
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+
+function renderMW() {
+  const d = mw.data;
+  if (!d) return;
+  const btn = document.getElementById("mw-silence");
+  btn.textContent = d.silenced ? "MASTER WARNING SILENCED - CLICK TO RE-ARM CHIME" : "MASTER WARNING SILENCE";
+  btn.className = "silence" + (d.silenced ? " on" : "");
+  const l3 = d.items.filter(i => i.level === 3 && !i.overridden).length;
+  document.getElementById("mw-state").textContent =
+    (d.silenced ? "Chime silenced" : "Chime armed") + (d.chime_available ? "" : " (no chime output on the displays yet)") +
+    " · active level 3 warnings: " + l3;
+  const t = document.getElementById("mw-items");
+  t.replaceChildren(el("tr", {}, el("th", {}, "LVL"), el("th", {}, "ITEM"), el("th", {}, "FOR"), el("th", {}, "DUE / AGE"), el("th")));
+  if (!d.items.length) t.append(el("tr", {}, el("td"), el("td", { colspan: "4" }, "No urgent or important items.")));
+  const names = { 3: "WARN", 2: "CAUT", 1: "ADVS" };
+  for (const it of d.items) {
+    const cls = it.overridden ? "ovr" : "lvl" + it.level;
+    let action = "";
+    if (it.level === 3 && !it.overridden) action = el("button", { class: "danger", onclick: () => armOverride(it) }, "Override…");
+    if (it.overridden) action = el("button", { onclick: () => mwAction({ action: "override_restore", key: it.key }, "Override removed; warning shown again.") }, "Show again");
+    t.append(el("tr", {}, el("td", { class: cls }, names[it.level] || String(it.level)), el("td", { class: cls }, it.item + (it.overridden ? " (overridden)" : "")),
+      el("td", {}, it.who), el("td", {}, it.when), el("td", { class: "btn" }, action)));
+  }
+  const m = document.getElementById("mw-msg");
+  m.textContent = mw.msg ? mw.msg.text : "";
+  m.className = "msg" + (mw.msg ? " " + mw.msg.kind : "");
+}
+
+async function refreshMW() {
+  try { mw.data = await napi("GET"); renderMW(); } catch (ex) {
+    document.getElementById("mw-state").textContent = "Could not load: " + ex.message;
+  }
+}
+
+async function mwAction(body, okText) {
+  try { mw.data = await napi("POST", body); mw.msg = { kind: "ok", text: okText }; }
+  catch (ex) { mw.msg = { kind: "err", text: "Not changed: " + ex.message }; }
+  renderMW();
+}
+
+function toggleSilence() {
+  const on = !(mw.data && mw.data.silenced);
+  mwAction({ action: on ? "silence" : "unsilence" }, on ? "Master warning chime silenced." : "Master warning chime re-armed.");
+}
+
+async function armOverride(it) {
+  // Step 1 of 2
+  if (!confirm("Override level 3 warning:\n\n" + it.item + "\n\nThis hides it from the Notifications view until the condition clears and happens again. Continue?")) return;
+  let res;
+  try { res = await napi("POST", { action: "override_arm", key: it.key }); }
+  catch (ex) { mw.msg = { kind: "err", text: "Override not started: " + ex.message }; renderMW(); return; }
+  mw.data = res;
+  // Step 2 of 2
+  if (!confirm("CONFIRM OVERRIDE (step 2 of 2):\n\n" + (res.confirm_item || it.item) + "\n\nPress OK to hide this warning, or Cancel to keep it.")) { mw.msg = { kind: "warn", text: "Override cancelled; warning unchanged." }; renderMW(); return; }
+  await mwAction({ action: "override_confirm", token: res.confirm_token, confirm: true }, "Warning overridden.");
+}
+
+refreshMW();
+setInterval(refreshMW, 10000);
 
 refresh();
 setInterval(() => { if (!Object.values(state.edits).some(e => e && e.dirty)) refresh(); }, 15000);

@@ -1597,6 +1597,105 @@ def build_page_t2(store=None, client_id: str = "", tz_name: str = "America/Chica
     return "TRELLO BOARD", [w]
 
 
+def build_page_n1(
+    store: HAStore,
+    client_id: str,
+    tz_name: str,
+    cameras: tuple[CameraConfig, ...] = (),
+    cal: CalendarStore | None = None,
+    trello: TrelloStore | None = None,
+    page_i: int = 1,
+    page_n: int = 1,
+) -> tuple[str, list[dict]]:
+    """Build N1: Notifications page, laid out like the g1 calendar agenda (read-only)."""
+    from . import notifications as notif
+    now = int(time.time())
+    widgets: list[dict] = [
+        {
+            "id": "hdr",
+            "type": "header",
+            "rect": [0, 0, 48, 2],
+            "title": "GAIA GARDENS · NOTIFICATIONS",
+            "outdoor": _outdoor_header(store),
+            "page": {"i": page_i, "n": page_n},
+            "ts": now,
+            "stale_after_s": 600,
+            "stale": False,
+        },
+    ]
+    items = notif.collect(store, cal, trello, tz_name, now)
+    shown, hidden = notif.visible_items(items)
+    counts = {lv: sum(1 for it in shown if it.level == lv) for lv in (3, 2, 1)}
+
+    # Paging: level 3 rows stay on every page; the rest rotate every PAGE_S seconds.
+    top = [it for it in shown if it.level == 3]
+    rest = [it for it in shown if it.level != 3]
+    per = max(1, notif.ROWS_PER_PAGE - len(top))
+    npages = max(1, -(-len(rest) // per))
+    pidx = 0 if npages == 1 else int(now // notif.PAGE_S) % npages
+    view = (top + rest[pidx * per:(pidx + 1) * per])[:notif.ROWS_PER_PAGE]
+
+    flash_off = bool(getattr(notif, "FLASH_OFF", False))
+    level_name = {3: "WARN", 2: "CAUT", 1: "ADVS"}
+    level_color = {3: "red", 2: "amber", 1: "cyan"}
+    rows = []
+    for it in view:
+        lc = level_color[it.level]
+        blank = it.level == 3 and flash_off
+        c_lvl = "black" if blank else lc
+        c_item = "black" if blank else ("red" if it.level == 3 else "white")
+        c_who = "black" if blank else "gray"
+        c_when = "black" if blank else (lc if it.level >= 2 else "amber")
+        rows.append({"cells": {
+            "lvl": {"t": level_name[it.level], "c": c_lvl},
+            "item": {"t": _fit(it.text, 44), "c": c_item},
+            "who": {"t": _fit(it.who, 10), "c": c_who},
+            "when": {"t": _fit(it.when, 17), "c": c_when},
+        }})
+    if not shown:
+        rows.append({"cells": {
+            "lvl": {"t": "", "c": "gray"},
+            "item": {"t": "NO URGENT OR IMPORTANT ITEMS", "c": "green"},
+            "who": {"t": "", "c": "gray"},
+            "when": {"t": "", "c": "gray"},
+        }})
+    parts = [f"{len(shown)} ITEMS", f"WARN {counts[3]}", f"CAUT {counts[2]}", f"ADVS {counts[1]}"]
+    if npages > 1:
+        parts.append(f"PAGE {pidx + 1}/{npages}")
+    if hidden:
+        parts.append(f"{len(hidden)} WARNING OVERRIDE")
+    if notif.CONTROL.silenced:
+        parts.append("CHIME SILENCED")
+    widgets.append({
+        "id": "notif_tbl",
+        "type": "table",
+        "rect": [1, 3, 46, 21],
+        "title": "NEEDS ATTENTION · " + " · ".join(parts),
+        "columns": [
+            {"key": "lvl", "title": "LVL", "chars": 5, "align": "left"},
+            {"key": "item", "title": "ITEM", "chars": 44, "align": "left"},
+            {"key": "who", "title": "FOR", "chars": 10, "align": "left"},
+            {"key": "when", "title": "DUE / AGE", "chars": 17, "align": "left"},
+        ],
+        "rows": rows,
+        "row_h": 36,
+        "ts": now,
+        "stale_after_s": 86400 * 3,
+        "stale": False,
+    })
+    widgets.append({
+        "id": "ftr",
+        "type": "footer",
+        "rect": [0, 25, 48, 2],
+        "chips": _footer_chips(store, now, cameras, cal, trello),
+        "right": f"mfd v0.2 n1 · {_tz_short(tz_name)}",
+        "ts": now,
+        "stale_after_s": 600,
+        "stale": False,
+    })
+    return "NOTIFICATIONS", widgets
+
+
 def build_page(
     page_id: str,
     store: HAStore,
@@ -1635,6 +1734,8 @@ def build_page(
         return build_page_a1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "h1":
         return build_page_h1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id == "n1":
+        return build_page_n1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "row":
         # Rowing preview slide (attic).
         from .rowing import build_page_row

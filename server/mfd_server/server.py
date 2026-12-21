@@ -12,6 +12,7 @@ from aiohttp import WSMsgType, web
 from .calendar_client import CalendarStore
 from .config import ServerConfig
 from .ha_client import HAStore
+from . import notifications as notif_mod
 from .pages import build_alerts, build_page, get_profile, render_page_ascii, rotation_page_ids
 from .rowing import ROW_PAGE_ID, rotation_pages_for
 from . import detections as det_mod
@@ -52,6 +53,9 @@ class MFDServer:
                                  snapshot_path=config.trello_snapshot, tz_name=config.tz_name)
         self.detections = det_mod.DetectionStore(config.ha_url, config.ha_token, config.tz_name)
         det_mod.STORE = self.detections
+        self.notif_history = notif_mod.EventHistory(config.ha_url, config.ha_token)
+        notif_mod.HISTORY = self.notif_history
+        self._flash_off = False
         self.clients: dict[str, ClientSession] = {}
         self._broadcast_pending = False
         self._last_broadcast = 0.0
@@ -69,6 +73,8 @@ class MFDServer:
             asyncio.create_task(self.trello.run(), name="mfd-trello"),
             asyncio.create_task(self.detections.run(), name="mfd-detections"),
             asyncio.create_task(self._detections_page_loop(), name="mfd-detections-paging"),
+            asyncio.create_task(self.notif_history.run(), name="mfd-notif-detections"),
+            asyncio.create_task(self._notif_flash_loop(), name="mfd-notif-flash"),
         ]
 
     async def on_shutdown(self, app: web.Application) -> None:
@@ -79,6 +85,7 @@ class MFDServer:
         self.cal.stop()
         self.trello.stop()
         self.detections.stop()
+        self.notif_history.stop()
         for t in self._bg_tasks:
             t.cancel()
         await asyncio.gather(*self._bg_tasks, return_exceptions=True)
@@ -162,6 +169,33 @@ class MFDServer:
                 await self.broadcast_updates()
             except Exception as exc:
                 log.warning("Detections paging broadcast failed: %s", exc)
+
+    async def _notif_flash_loop(self) -> None:
+        """Level 3 rows on n1 flash: the installed clients redraw only on updates (or every
+        5 s), so while a display is showing n1 with an active level 3 item, rebuild n1
+        every second with the level 3 rows alternately hidden."""
+        while True:
+            now = time.time()
+            await asyncio.sleep(notif_mod.FLASH_PERIOD_S - (now % notif_mod.FLASH_PERIOD_S) + 0.02)
+            try:
+                # Displays whose rotation contains n1 (status page_id is only sent every 30 s).
+                viewers = [v for v in self.clients.values()
+                           if not v.ws.closed and (notif_mod.PAGE_ID in {pid for pid, _ in (v.sent_rotation or ())}
+                                                  or (v.last_status.get("page_id") or v.current_page) == notif_mod.PAGE_ID)]
+                if not viewers:
+                    if self._flash_off:
+                        self._flash_off = False
+                        notif_mod.FLASH_OFF = False
+                    continue
+                active = notif_mod.flashing_active(self.store, self.cal, self.trello, self.config.tz_name)
+                if not active and not self._flash_off:
+                    continue
+                self._flash_off = (not self._flash_off) if active else False
+                notif_mod.FLASH_OFF = self._flash_off
+                for sess in viewers:
+                    await self._send_page_update(sess, notif_mod.PAGE_ID)
+            except Exception as exc:
+                log.warning("Notification flash loop failed: %s", exc)
 
     async def _heartbeat_loop(self) -> None:
         tick = 0

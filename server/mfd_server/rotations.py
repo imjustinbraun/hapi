@@ -41,6 +41,7 @@ PAGE_NAMES: dict[str, str] = {
     "t2": "Trello Board",
     "a1": "Ale's Office Comfort",
     "h1": "House Status",
+    "n1": "Notifications",
 }
 
 # The rowing preview slide is inserted automatically on Ale's office TV around

@@ -110,6 +110,9 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     "binary_sensor.ales_office_presence_motion",
     "binary_sensor.living_room_motion",
     "binary_sensor.justin_s_office_window_motion",
+    # Notifications page (n1), added Dec 20, 2026
+    "lock.lr006sl_lock_mechanism",
+    "binary_sensor.hvac_t_relay_status",
 })
 
 HISTORY_ENTITIES: tuple[str, ...] = (

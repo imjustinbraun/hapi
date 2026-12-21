@@ -6,6 +6,9 @@ GET  /configurator            the editor page
 GET  /configurator/api/rotations   current rotations, page catalog, client status
 POST /configurator/api/rotations   {"screen": ..., "rotation": [{"id","dwell_s"}, ...]}
                                    or {"screen": ..., "reset": true}
+GET  /configurator/api/notifications  silence state and current notification items
+POST /configurator/api/notifications  {"action": "silence" | "unsilence" | "override_arm" (key) |
+                                   "override_confirm" (token, confirm=true) | "override_restore" (key)}
 
 Access: only clients on loopback, private LAN ranges, or the Tailscale range.
 Requests are refused if the Host header is not an IP literal or a local name
@@ -128,6 +131,26 @@ def _all_state(server) -> dict:
     }
 
 
+def _notif_state(server) -> dict:
+    from . import notifications as notif
+    items = notif.collect(server.store, server.cal, server.trello, server.config.tz_name)
+    shown, hidden = notif.visible_items(items)
+    ov = notif.CONTROL.overrides()
+
+    def row(it, overridden=False):
+        return {"key": it.okey, "level": it.level, "item": it.text, "who": it.who, "when": it.when,
+                "overridden": overridden, "override_ts": (ov.get(it.okey) or {}).get("ts") if overridden else None}
+    return {
+        "silenced": notif.CONTROL.silenced,
+        "silenced_ts": notif.CONTROL.data.get("silenced_ts", 0),
+        "silenced_by": notif.CONTROL.data.get("silenced_by", ""),
+        "chime_available": False,
+        "items": [row(it) for it in shown] + [row(it, True) for it in hidden],
+        "inbox_present": notif.INBOX_PATH.is_file(),
+        "confirm_window_s": notif.CONFIRM_WINDOW_S,
+    }
+
+
 def setup_configurator(app: web.Application, server) -> None:
     async def page(request: web.Request) -> web.Response:
         return web.Response(text=_HTML_PATH.read_text(encoding="utf-8"), content_type="text/html", charset="utf-8")
@@ -166,8 +189,61 @@ def setup_configurator(app: web.Application, server) -> None:
         out["applied_to"] = pushed
         return web.json_response(out)
 
+    async def get_notifications(request: web.Request) -> web.Response:
+        try:
+            return web.json_response(_notif_state(server))
+        except Exception as exc:
+            log.warning("Notifications state failed: %s", exc)
+            return web.json_response({"error": "notifications unavailable"}, status=500)
+
+    async def post_notifications(request: web.Request) -> web.Response:
+        from . import notifications as notif
+        if request.content_length and request.content_length > MAX_BODY:
+            return web.json_response({"error": "request too large"}, status=413)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return web.json_response({"error": "body must be JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "body must be a JSON object"}, status=400)
+        action = body.get("action")
+        try:
+            if action == "silence":
+                notif.CONTROL.set_silenced(True, "configurator")
+            elif action == "unsilence":
+                notif.CONTROL.set_silenced(False, "configurator")
+            elif action == "override_arm":
+                key = str(body.get("key", ""))
+                items = notif.collect(server.store, server.cal, server.trello, server.config.tz_name)
+                target = next((it for it in items if it.okey == key and it.level == 3), None)
+                if target is None:
+                    return web.json_response({"error": "no active level 3 warning with that key"}, status=400)
+                tok = notif.CONTROL.arm_override(key, "configurator")
+                out = _notif_state(server)
+                out["confirm_token"] = tok
+                out["confirm_item"] = target.text
+                return web.json_response(out)
+            elif action == "override_confirm":
+                if body.get("confirm") is not True:
+                    return web.json_response({"error": "second confirmation required"}, status=400)
+                okey = notif.CONTROL.confirm_override(str(body.get("token", "")), "configurator")
+                if okey is None:
+                    return web.json_response({"error": "confirmation expired or not started; start the override again"}, status=400)
+            elif action == "override_restore":
+                notif.CONTROL.clear_override(str(body.get("key", "")))
+            else:
+                return web.json_response({"error": f"unknown action {action!r}"}, status=400)
+        except OSError as exc:
+            log.error("Saving notifications control failed: %s", exc)
+            return web.json_response({"error": "could not write control file"}, status=500)
+        await server.broadcast_updates()
+        log.info("Notifications control: %s (configurator)", action)
+        return web.json_response(_notif_state(server))
+
     app.middlewares.append(configurator_guard)
     app.router.add_get("/configurator", redirect)
     app.router.add_get("/configurator/", page)
     app.router.add_get("/configurator/api/rotations", get_rotations)
     app.router.add_post("/configurator/api/rotations", post_rotations)
+    app.router.add_get("/configurator/api/notifications", get_notifications)
+    app.router.add_post("/configurator/api/notifications", post_notifications)

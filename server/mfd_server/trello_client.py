@@ -23,6 +23,7 @@ class TrelloCard:
     due_complete: bool = False
     members: tuple[str, ...] = ()
     label_colors: tuple[str, ...] = ()
+    due_raw: str | None = None   # full ISO due (notifications page n1)
 
 
 class TrelloStore:
@@ -85,6 +86,7 @@ class TrelloStore:
                 labels=tuple(str(x) for x in c.get("labels", []) if x),
                 members=tuple(str(x) for x in (c.get("members") or []) if x),
                 label_colors=tuple(str(x) for x in (c.get("label_colors") or []) if x),
+                due_raw=str(due_raw) if due_raw else None,
                 due_complete=bool(c.get("due_complete")),
             ))
         self.cards = cards
@@ -141,7 +143,8 @@ class TrelloStore:
                 lname = list_map.get(str(c.get("idList", "")), "OTHER")
                 lbls = tuple(str(lb.get("name", "")) for lb in c.get("labels", []) if lb.get("name"))
                 due = str(c["due"])[:10] if c.get("due") else None
-                cards.append(TrelloCard(list_name=lname, name=str(c.get("name", "")), due=due, labels=lbls))
+                cards.append(TrelloCard(list_name=lname, name=str(c.get("name", "")), due=due, labels=lbls,
+                                        due_raw=str(c["due"]) if c.get("due") else None))
 
             self.cards = cards
             self.last_ok_ts = int(time.time())
