@@ -243,6 +243,7 @@ function renderMW() {
   const l3 = d.items.filter(i => i.level === 3 && !i.overridden).length;
   document.getElementById("mw-state").textContent =
     (d.silenced ? "Chime silenced" : "Chime armed") + (d.chime_available ? "" : " (no chime output on the displays yet)") +
+    (d.ha_silence_entity ? " · Home Assistant: " + d.ha_silence_entity + (d.ha_silence_available ? " (in sync)" : " (unavailable)") : "") +
     " · active level 3 warnings: " + l3;
   const t = document.getElementById("mw-items");
   t.replaceChildren(el("tr", {}, el("th", {}, "LVL"), el("th", {}, "ITEM"), el("th", {}, "FOR"), el("th", {}, "DUE / AGE"), el("th")));

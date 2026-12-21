@@ -113,6 +113,8 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     # Notifications page (n1), added Dec 20, 2026
     "lock.lr006sl_lock_mechanism",
     "binary_sensor.hvac_t_relay_status",
+    # Master Warning Silence helper (notifications n1), added Dec 20, 2026
+    "input_boolean.master_warning_silence",
 })
 
 HISTORY_ENTITIES: tuple[str, ...] = (

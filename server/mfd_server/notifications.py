@@ -614,3 +614,119 @@ def flashing_active(store, cal, trello, tz_name) -> bool:
         return any(it.level == 3 for it in shown)
     except Exception:
         return False
+
+
+# ---------------------------------------------------------------- Home Assistant silence helper sync
+HA_SILENCE_ENTITY = "input_boolean.master_warning_silence"
+HA_SYNC_S = 2.0
+
+
+class HASilenceSync:
+    """Keep the local silence flag and HA helper input_boolean.master_warning_silence in step.
+
+    Last-change-wins, using the helper's last_changed time and the local silenced_ts:
+    - helper changed since the last sync -> local follows the helper (source "home assistant")
+    - otherwise, if the two differ -> the helper is set to the local value (configurator change)
+    On the first sync after the control file has no sync record, the helper wins if they differ.
+    The only Home Assistant service this calls is input_boolean.turn_on/turn_off on this one helper.
+    """
+
+    def __init__(self, store, ha_url: str, ha_token: str, control: "Control | None" = None) -> None:
+        self.store = store
+        self.ha_url = ha_url.rstrip("/")
+        self.ha_token = ha_token
+        self.control = control or CONTROL
+        self._lock = asyncio.Lock()
+        self._stop = asyncio.Event()
+        self._last_err = ""
+        self.ha_available = False
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _ha_state(self):
+        st = self.store.get(HA_SILENCE_ENTITY) if self.store is not None else None
+        if st is None or st.state not in ("on", "off"):
+            return None
+        return st
+
+    async def _call(self, on: bool) -> bool:
+        service = "turn_on" if on else "turn_off"
+        headers = {"Authorization": f"Bearer {self.ha_token}"}
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.post(f"{self.ha_url}/api/services/input_boolean/{service}",
+                                        json={"entity_id": HA_SILENCE_ENTITY}, headers=headers) as resp:
+                    if resp.status == 200:
+                        return True
+                    self._warn(f"HA silence helper {service} returned HTTP {resp.status}")
+        except Exception as exc:
+            self._warn(f"HA silence helper {service} failed: {type(exc).__name__}")
+        return False
+
+    def _warn(self, msg: str) -> None:
+        if msg != self._last_err:
+            self._last_err = msg
+            log.warning("%s", msg)
+
+    async def sync_once(self) -> bool:
+        """Returns True if the local silence state changed."""
+        async with self._lock:
+            st = self._ha_state()
+            self.ha_available = st is not None
+            if st is None or not self.store.connected:
+                return False
+            c = self.control
+            c.load()
+            ha_on = st.state == "on"
+            ha_changed_ts = float(st.last_changed_ts or 0)
+            rec = c.data.get("ha_sync")
+            local_on = bool(c.data.get("silenced"))
+            local_ts = float(c.data.get("silenced_ts") or 0)
+            if not isinstance(rec, dict):
+                # First sync: adopt the helper if it differs.
+                c.data["ha_sync"] = {"ha_changed_ts": ha_changed_ts, "value": ha_on}
+                if ha_on != local_on:
+                    c.data.update(silenced=ha_on, silenced_ts=int(time.time()), silenced_by="home assistant")
+                    c.save()
+                    log.info("Master warning silence: first sync adopted Home Assistant value %s", ha_on)
+                    return True
+                c.save()
+                return False
+            seen_ts = float(rec.get("ha_changed_ts") or 0)
+            if ha_changed_ts > seen_ts + 0.0005:
+                # The helper changed in Home Assistant since the last sync.
+                c.data["ha_sync"] = {"ha_changed_ts": ha_changed_ts, "value": ha_on}
+                changed = ha_on != local_on
+                if changed and local_ts > ha_changed_ts:
+                    # Both changed; the local (configurator) change is newer: push it.
+                    c.save()
+                    if await self._call(local_on):
+                        log.info("Master warning silence: configurator value %s sent to Home Assistant", local_on)
+                    return False
+                if changed:
+                    c.data.update(silenced=ha_on, silenced_ts=int(time.time()), silenced_by="home assistant")
+                    log.info("Master warning silence: Home Assistant set it to %s", ha_on)
+                c.save()
+                return changed
+            if ha_on != local_on:
+                if await self._call(local_on):
+                    log.info("Master warning silence: configurator value %s sent to Home Assistant", local_on)
+            return False
+
+    async def run(self, on_change=None) -> None:
+        if not self.ha_token:
+            return
+        while not self._stop.is_set():
+            try:
+                if await self.sync_once() and on_change is not None:
+                    await on_change()
+            except Exception as exc:
+                self._warn(f"HA silence sync failed: {type(exc).__name__}")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=HA_SYNC_S)
+            except asyncio.TimeoutError:
+                pass
+
+
+HA_SYNC: "HASilenceSync | None" = None

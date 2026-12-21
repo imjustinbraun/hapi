@@ -56,6 +56,8 @@ class MFDServer:
         self.notif_history = notif_mod.EventHistory(config.ha_url, config.ha_token)
         notif_mod.HISTORY = self.notif_history
         self._flash_off = False
+        self.ha_silence = notif_mod.HASilenceSync(self.store, config.ha_url, config.ha_token)
+        notif_mod.HA_SYNC = self.ha_silence
         self.clients: dict[str, ClientSession] = {}
         self._broadcast_pending = False
         self._last_broadcast = 0.0
@@ -75,6 +77,7 @@ class MFDServer:
             asyncio.create_task(self._detections_page_loop(), name="mfd-detections-paging"),
             asyncio.create_task(self.notif_history.run(), name="mfd-notif-detections"),
             asyncio.create_task(self._notif_flash_loop(), name="mfd-notif-flash"),
+            asyncio.create_task(self.ha_silence.run(self.schedule_broadcast), name="mfd-notif-ha-silence"),
         ]
 
     async def on_shutdown(self, app: web.Application) -> None:
@@ -86,6 +89,7 @@ class MFDServer:
         self.trello.stop()
         self.detections.stop()
         self.notif_history.stop()
+        self.ha_silence.stop()
         for t in self._bg_tasks:
             t.cancel()
         await asyncio.gather(*self._bg_tasks, return_exceptions=True)

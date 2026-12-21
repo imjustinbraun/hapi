@@ -147,6 +147,8 @@ def _notif_state(server) -> dict:
         "chime_available": False,
         "items": [row(it) for it in shown] + [row(it, True) for it in hidden],
         "inbox_present": notif.INBOX_PATH.is_file(),
+        "ha_silence_entity": notif.HA_SILENCE_ENTITY,
+        "ha_silence_available": bool(getattr(notif.HA_SYNC, "ha_available", False)),
         "confirm_window_s": notif.CONFIRM_WINDOW_S,
     }
 
@@ -236,6 +238,11 @@ def setup_configurator(app: web.Application, server) -> None:
         except OSError as exc:
             log.error("Saving notifications control failed: %s", exc)
             return web.json_response({"error": "could not write control file"}, status=500)
+        if action in ("silence", "unsilence") and getattr(server, "ha_silence", None) is not None:
+            try:
+                await server.ha_silence.sync_once()
+            except Exception as exc:
+                log.warning("HA silence sync after configurator change failed: %s", type(exc).__name__)
         await server.broadcast_updates()
         log.info("Notifications control: %s (configurator)", action)
         return web.json_response(_notif_state(server))
