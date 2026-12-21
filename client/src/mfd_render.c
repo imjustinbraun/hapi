@@ -1066,7 +1066,7 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
         }
     }
 
-    if (week && W <= 1920 && H <= 1080) {
+    if (W <= 1920 && H <= 1080) {
         /* background before the gridlines, used to clear the halo outside short blocks */
         memcpy(cg_bg, fb->backbuf, (size_t)W * (size_t)H * sizeof(mfd_color_t));
     }
@@ -1108,7 +1108,7 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
             if (bx1 - bx0 < 3 || by1 - by0 < 2) continue;
             mfd_fb_fill_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, cg_dark(cc));
             mfd_fb_stroke_rect(fb, bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
-            if (week && (by1 - by0) < CG_SHORT_MAX_H && W <= 1920 && H <= 1080) {
+            if ((by1 - by0) < CG_SHORT_MAX_H && W <= 1920 && H <= 1080) {   /* g3 and g2 (Dec 21) */
                 if (cg_nshort < CG_MAX_SHORT) {
                     cg_short_t *q = &cg_short[cg_nshort++];
                     q->bx0 = bx0; q->bx1 = bx1; q->by0 = by0; q->by1 = by1;
@@ -1302,7 +1302,7 @@ static void draw_calgrid(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render
     }
 
     /* Deferred pass: short week blocks, option B */
-    if (week && cg_nshort > 0) {
+    if (cg_nshort > 0) {
         const mfd_font_face_t *fs = mfd_font_nearest(16);
         for (int k = 0; k < cg_nshort; k++) {
             cg_short_t *q = &cg_short[k];
@@ -1746,11 +1746,14 @@ static void draw_motionstack(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_re
         bool clear = strcmp(state, "clear") == 0;
         int by = bottom - (n - i) * row_h - (n - 1 - i) * gap;
         if (by < r.y) by = r.y;
-        mfd_fb_fill_rect(fb, bx, by, bw, row_h, MFD_COL_BLACK);
+        /* Dec 21, 2026 (Justin): a tag detecting motion is a filled yellow block with
+         * black text. Clear/unknown tags are unchanged (gray outline, gray text). */
+        bool filled = on && !stale;
+        mfd_fb_fill_rect(fb, bx, by, bw, row_h, filled ? MFD_COL_AMBER : MFD_COL_BLACK);
         mfd_color_t outline = on ? MFD_COL_AMBER : MFD_COL_GRAY;
         if (stale) outline = MFD_COL_GRAY;
-        mfd_fb_stroke_rect(fb, bx, by, bw, row_h, on ? 2 : 1, outline);
-        mfd_color_t tc = stale ? MFD_COL_GRAY : (on ? MFD_COL_AMBER : (clear ? mfd_rgb565(150, 150, 150) : MFD_COL_GRAY));
+        if (!filled) mfd_fb_stroke_rect(fb, bx, by, bw, row_h, on ? 2 : 1, outline);
+        mfd_color_t tc = stale ? MFD_COL_GRAY : (on ? MFD_COL_BLACK : (clear ? mfd_rgb565(150, 150, 150) : MFD_COL_GRAY));
         mfd_font_draw_aligned(fb, f, bx, by + (row_h - f->cell_h) / 2, bw,
                               "center", mfd_json_str(it, "text", ""), tc);
     }

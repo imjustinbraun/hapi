@@ -20,6 +20,7 @@ mfd_color_t mfd_color_from_name(const char *name) {
     if (strcmp(name, "magenta") == 0) return MFD_COL_MAGENTA;
     if (strcmp(name, "gray") == 0)    return MFD_COL_GRAY;
     if (strcmp(name, "dim") == 0)     return MFD_COL_DIM;
+    if (strcmp(name, "blue") == 0)    return mfd_rgb565(90, 150, 255);   /* garage solar export, Dec 21 2026 */
     return MFD_COL_WHITE;
 }
 

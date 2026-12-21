@@ -511,6 +511,10 @@ def build_page_d1(
         else:
             v_str, u_str = f"{w:.0f}", "W"
             col_c = "green" if w > 5.0 else "gray"
+            # Garage subpanel carries the solar: a negative value means it is exporting
+            # power, so show it blue instead of gray (Justin, Dec 21, 2026).
+            if label == "GARAGE SUB" and w < 0.0:
+                col_c = "blue"
 
         pts = store.spark_step(p_eid)
         widgets.append({
@@ -537,7 +541,7 @@ def build_page_d1(
     elif blower_on:
         f_txt, f_col, f_st = "BLOWER", "cyan", "on"
     else:
-        f_txt, f_col, f_st = "NORMAL", "green", "on"
+        f_txt, f_col, f_st = "IDLE", "green", "on"   # was NORMAL; Justin, Dec 21, 2026
 
     widgets.append({
         "id": "st_furnace",

@@ -137,6 +137,7 @@
     magenta: "#FF40FF",
     gray:    "#707070",
     dim:     "#303030",
+    blue:    "#5A96FF",
   };
 
   const FONT_SIZES = [16, 20, 24, 28, 32, 40, 56, 88, 120];
@@ -831,11 +832,13 @@
       const on = state === "motion", clear = state === "clear";
       let by = bottom - (n - i) * rowH - (n - 1 - i) * gap;
       if (by < r.y) by = r.y;
-      fillRect(bx, by, bw, rowH, COLORS.black);
+      // Dec 21, 2026 (Justin): motion = filled yellow block with black text; clear unchanged.
+      const filled = on && !stale;
+      fillRect(bx, by, bw, rowH, filled ? COLORS.amber : COLORS.black);
       let outline = on ? COLORS.amber : COLORS.gray;
       if (stale) outline = COLORS.gray;
-      strokeRect(bx, by, bw, rowH, on ? 2 : 1, outline);
-      const tc = stale ? COLORS.gray : (on ? COLORS.amber : (clear ? "rgb(150,150,150)" : COLORS.gray));
+      if (!filled) strokeRect(bx, by, bw, rowH, on ? 2 : 1, outline);
+      const tc = stale ? COLORS.gray : (on ? COLORS.black : (clear ? "rgb(150,150,150)" : COLORS.gray));
       drawAligned(f, bx, by + Math.floor((rowH - f.cellH) / 2), bw, "center", it.text || "", tc);
     }
   }
@@ -967,7 +970,7 @@
     }
 
     const cgShort = [];
-    const cgBg = (week) ? ctx.getImageData(0, 0, W, H) : null;
+    const cgBg = ctx.getImageData(0, 0, W, H);
     for (let m = startMin; m <= endMin; m += 15) {
       const y = top + Math.round(((m - startMin) / span) * (bottom - top));
       if (m % 60 === 0) {
@@ -996,7 +999,7 @@
       if (bx1 - bx0 < 3 || by1 - by0 < 2) continue;
       fillRect(bx0, by0, bx1 - bx0, by1 - by0, scaleColor(cc, 5));
       strokeRect(bx0, by0, bx1 - bx0, by1 - by0, (bx1 - bx0 > 6 && by1 - by0 > 6) ? 2 : 1, cc);
-      if (week && (by1 - by0) < 24) {
+      if ((by1 - by0) < 24) {   // g3 and g2 short blocks, option B
         cgShort.push({ bx0, bx1, by0, by1, y0, y1, cc, title: e.title || "" });
         continue;   /* drawn in the deferred short-block pass */
       }
@@ -1050,7 +1053,7 @@
     /* Deferred pass: short week blocks, option B. Drop the top and bottom
      * borders, keep the side edges, and clear a small halo behind each glyph
      * so no gridline or neighbouring border crosses the text. */
-    if (week && cgShort.length) {
+    if (cgShort.length) {
       const fs = f16;
       const putBg = (img, x, y) => {
         const i = (y * W + x) * 4;
