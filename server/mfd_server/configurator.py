@@ -7,8 +7,12 @@ GET  /configurator/api/rotations   current rotations, page catalog, client statu
 POST /configurator/api/rotations   {"screen": ..., "rotation": [{"id","dwell_s"}, ...]}
                                    or {"screen": ..., "reset": true}
 GET  /configurator/api/notifications  silence state and current notification items
-POST /configurator/api/notifications  {"action": "silence" | "unsilence" | "override_arm" (key) |
-                                   "override_confirm" (token, confirm=true) | "override_restore" (key)}
+POST /configurator/api/notifications  {"action": "silence" | "unsilence"   (master chime)
+                                   | "item_silence" (key) | "item_dismiss" (key, level 1/2)
+                                   | "dismiss_arm" (key, level 3) |
+                                   "dismiss_confirm" (token, confirm=true) | "item_restore" (key)}
+                                   Old names override_arm / override_confirm / override_restore
+                                   still work and mean level 3 dismiss / show again.
 
 Access: only clients on loopback, private LAN ranges, or the Tailscale range.
 Requests are refused if the Host header is not an IP literal or a local name
@@ -131,21 +135,60 @@ def _all_state(server) -> dict:
     }
 
 
+def _fmt_local(ts, tz_name: str) -> str:
+    if not ts:
+        return ""
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        return datetime.fromtimestamp(float(ts), ZoneInfo(tz_name)).strftime("%a %m/%d %I:%M %p").replace(" 0", " ")
+    except Exception:
+        return ""
+
+
 def _notif_state(server) -> dict:
     from . import notifications as notif
-    items = notif.collect(server.store, server.cal, server.trello, server.config.tz_name)
-    shown, hidden = notif.visible_items(items)
-    ov = notif.CONTROL.overrides()
+    tz_name = server.config.tz_name
+    items = notif.collect(server.store, server.cal, server.trello, tz_name)
+    shown, hid = notif.evaluate_hidden(items)
 
-    def row(it, overridden=False):
-        return {"key": it.okey, "level": it.level, "item": it.text, "who": it.who, "when": it.when,
-                "overridden": overridden, "override_ts": (ov.get(it.okey) or {}).get("ts") if overridden else None}
+    def row(it, rec=None):
+        d = {"key": it.okey, "level": it.level, "item": it.text, "who": it.who, "when": it.when,
+             "hidden": rec is not None, "overridden": rec is not None}
+        if rec is not None:
+            mode = rec.get("mode") or "dismiss"
+            d["mode"] = mode
+            d["hidden_ts"] = rec.get("ts")
+            d["hidden_at"] = _fmt_local(rec.get("ts"), tz_name)
+            if mode == "silence":
+                d["until"] = rec.get("until")
+                d["until_text"] = _fmt_local(rec.get("until"), tz_name)
+        return d
+
+    hidden_rows = [row(it, rec) for it, rec in hid]
+    # Hidden records whose condition is not active right now (still remembered).
+    active_keys = {it.okey for it in items}
+    inactive = []
+    for k, rec in sorted(notif.CONTROL.hidden().items(), key=lambda kv: -float((kv[1] or {}).get("ts") or 0)):
+        if k in active_keys:
+            continue
+        mode = rec.get("mode") or "dismiss"
+        d = {"key": k, "level": int(rec.get("level") or 1), "item": rec.get("text") or k,
+             "who": rec.get("who") or "", "when": "", "hidden": True, "overridden": True,
+             "inactive": True, "mode": mode, "cleared": bool(rec.get("cleared")),
+             "hidden_at": _fmt_local(rec.get("ts"), tz_name)}
+        if mode == "silence":
+            d["until_text"] = _fmt_local(rec.get("until"), tz_name)
+        inactive.append(d)
     return {
         "silenced": notif.CONTROL.silenced,
         "silenced_ts": notif.CONTROL.data.get("silenced_ts", 0),
         "silenced_by": notif.CONTROL.data.get("silenced_by", ""),
         "chime_available": False,
-        "items": [row(it) for it in shown] + [row(it, True) for it in hidden],
+        "items": [row(it) for it in shown] + hidden_rows,
+        "inactive_hidden": inactive,
+        "silence_hours": notif.SILENCE_S // 3600,
+        "clear_grace_s": notif.CLEAR_GRACE_S,
         "inbox_present": notif.INBOX_PATH.is_file(),
         "ha_silence_entity": notif.HA_SILENCE_ENTITY,
         "ha_silence_available": bool(getattr(notif.HA_SYNC, "ha_available", False)),
@@ -214,25 +257,37 @@ def setup_configurator(app: web.Application, server) -> None:
                 notif.CONTROL.set_silenced(True, "configurator")
             elif action == "unsilence":
                 notif.CONTROL.set_silenced(False, "configurator")
-            elif action == "override_arm":
+            elif action in ("item_silence", "item_dismiss"):
+                key = str(body.get("key", ""))
+                items = notif.collect(server.store, server.cal, server.trello, server.config.tz_name)
+                target = next((it for it in items if it.okey == key), None)
+                if target is None:
+                    return web.json_response({"error": "no active notification with that key"}, status=400)
+                if action == "item_silence":
+                    notif.CONTROL.hide_item(target, "silence", "configurator")
+                elif target.level == 3:
+                    return web.json_response({"error": "level 3 warnings need the two-step dismiss confirmation"}, status=400)
+                else:
+                    notif.CONTROL.hide_item(target, "dismiss", "configurator")
+            elif action in ("override_arm", "dismiss_arm"):
                 key = str(body.get("key", ""))
                 items = notif.collect(server.store, server.cal, server.trello, server.config.tz_name)
                 target = next((it for it in items if it.okey == key and it.level == 3), None)
                 if target is None:
                     return web.json_response({"error": "no active level 3 warning with that key"}, status=400)
-                tok = notif.CONTROL.arm_override(key, "configurator")
+                tok = notif.CONTROL.arm_override(key, "configurator", target.level, target)
                 out = _notif_state(server)
                 out["confirm_token"] = tok
                 out["confirm_item"] = target.text
                 return web.json_response(out)
-            elif action == "override_confirm":
+            elif action in ("override_confirm", "dismiss_confirm"):
                 if body.get("confirm") is not True:
                     return web.json_response({"error": "second confirmation required"}, status=400)
                 okey = notif.CONTROL.confirm_override(str(body.get("token", "")), "configurator")
                 if okey is None:
-                    return web.json_response({"error": "confirmation expired or not started; start the override again"}, status=400)
-            elif action == "override_restore":
-                notif.CONTROL.clear_override(str(body.get("key", "")))
+                    return web.json_response({"error": "confirmation expired or not started; start the dismiss again"}, status=400)
+            elif action in ("override_restore", "item_restore"):
+                notif.CONTROL.show_again(str(body.get("key", "")))
             else:
                 return web.json_response({"error": f"unknown action {action!r}"}, status=400)
         except OSError as exc:

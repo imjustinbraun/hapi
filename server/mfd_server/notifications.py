@@ -15,8 +15,10 @@ Added Dec 20, 2026 at Justin's request. Sources:
   packages, parts). Nothing is shown from the inbox unless a bot writes it.
 
 Levels: 3 = red master warning (row flashes), 2 = amber caution, 1 = advisory.
-Level 3 rows can only be hidden with a two-step override; they come back if the
-condition clears and happens again. Silence only affects chimes (no chime output yet).
+Per-item Silence and Dismiss (Dec 21, 2026, Justin): every row can be silenced (hidden
+for 2 days, then back if still active) or dismissed (hidden until the condition clears
+and happens again). Level 3 dismiss needs the two-step confirmation (formerly "override").
+The master silence button only affects chimes (no chime output yet).
 """
 
 import asyncio
@@ -46,7 +48,13 @@ ROWS_PER_PAGE = 18          # same as the g1 agenda table
 PAGE_S = 10
 FLASH_PERIOD_S = 1.0
 CONFIRM_WINDOW_S = 60      # second override step must follow within this time
-OVERRIDE_MAX_AGE_S = 7 * 86400
+OVERRIDE_MAX_AGE_S = 7 * 86400   # legacy (old level-3 overrides); no longer applied
+SILENCE_S = 2 * 86400           # per-item Silence hides for 2 days
+CLEAR_GRACE_S = 5 * 60          # absent this long (source available) = condition cleared
+SEEN_WRITE_S = 60               # persist last_seen at most this often
+HIDDEN_KEEP_S = 30 * 86400      # forget records whose condition cleared this long ago
+EPISODE_DRIFT_S = 2.0           # ignore sub-2 s last_changed drift (HA restart)
+TRACK_TICK_S = 5.0
 
 DETECTION_WINDOW_S = 2 * 3600   # camera detections stay listed this long after the latest one
 GROUP_GAP_S = 120
@@ -244,42 +252,84 @@ class Control:
         self.load()
         return dict(self.data.get("overrides") or {})
 
-    def arm_override(self, okey: str, by: str) -> str:
+    def arm_override(self, okey: str, by: str, level: int = 3, it: "Item | None" = None) -> str:
         self.load()
         tok = secrets.token_hex(8)
         pend = {k: v for k, v in (self.data.get("pending") or {}).items()
                 if time.time() - v.get("ts", 0) < CONFIRM_WINDOW_S}
-        pend[tok] = {"okey": okey, "ts": time.time(), "by": by}
+        pend[tok] = {"okey": okey, "ts": time.time(), "by": by, "level": level}
+        if it is not None:
+            pend[tok]["item"] = {"id": it.id, "episode": it.episode or "", "source": it.source,
+                                 "text": it.text, "who": it.who, "when": it.when}
         self.data["pending"] = pend
         self.save()
         return tok
 
     def confirm_override(self, tok: str, by: str) -> str | None:
+        """Second step of a level 3 dismiss. Returns the confirmed key."""
         self.load()
         p = (self.data.get("pending") or {}).pop(tok, None)
         if not p or time.time() - p.get("ts", 0) > CONFIRM_WINDOW_S:
             self.save()
             return None
-        ov = self.data.setdefault("overrides", {})
-        ov[p["okey"]] = {"ts": int(time.time()), "by": by}
+        meta = p.get("item")
+        it = Item(meta["id"], int(p.get("level") or 3), meta.get("text", ""), meta.get("who", ""),
+                  meta.get("when", ""), source=meta.get("source", ""), episode=meta.get("episode", "")) if meta else None
+        self._hide(p["okey"], "dismiss", by, int(p.get("level") or 3), it)
         self.save()
         return p["okey"]
 
-    def clear_override(self, okey: str) -> None:
+    # per-item silence / dismiss records
+    def hidden(self) -> dict:
         self.load()
-        if okey in (self.data.get("overrides") or {}):
-            del self.data["overrides"][okey]
+        return dict(self.data.get("hidden") or {})
+
+    def _hide(self, key: str, mode: str, by: str, level: int, it: "Item | None" = None) -> None:
+        now = time.time()
+        h = self.data.setdefault("hidden", {})
+        rec = dict(h.get(key) or {})
+        rec.update(mode=mode, ts=int(now), by=by, level=level)
+        if mode == "silence":
+            rec["until"] = int(now + SILENCE_S)
+        else:
+            rec.pop("until", None)
+        rec.pop("legacy_override", None)
+        if it is not None:
+            rec.update(id=it.id, episode=it.episode or "", source=it.source, text=it.text,
+                       who=it.who, when=it.when)
+        else:
+            rec.setdefault("id", key.split("|", 1)[0])
+            if "|" in key:
+                rec.setdefault("episode", key.split("|", 1)[1])
+        rec["last_seen"] = now
+        rec["absent_since"] = None
+        rec.pop("absent_paused", None)
+        rec["cleared"] = False
+        h[key] = rec
+        (self.data.get("overrides") or {}).pop(key, None)
+
+    def hide_item(self, it: "Item", mode: str, by: str) -> None:
+        self.load()
+        self._hide(it.okey, mode, by, it.level, it)
+        self.save()
+
+    def show_again(self, key: str) -> bool:
+        self.load()
+        h = self.data.get("hidden") or {}
+        ov = self.data.get("overrides") or {}
+        found = key in h or key in ov
+        h.pop(key, None)
+        ov.pop(key, None)
+        if found:
             self.save()
+        return found
+
+    def clear_override(self, okey: str) -> None:
+        self.show_again(okey)
 
     def prune_overrides(self, active_okeys: set[str]) -> None:
-        """Forget overrides whose condition has cleared, so a recurrence shows again."""
-        self.load()
-        ov = self.data.get("overrides") or {}
-        now = time.time()
-        keep = {k: v for k, v in ov.items() if k in active_okeys and now - v.get("ts", 0) < OVERRIDE_MAX_AGE_S}
-        if keep != ov:
-            self.data["overrides"] = keep
-            self.save()
+        """Legacy no-op: hidden records are ended by evaluate_hidden(), not by a time limit."""
+        return
 
 
 CONTROL = Control()
@@ -447,8 +497,9 @@ _co2_warned = False
 
 def collect(store, cal, trello, tz_name: str, now: float | None = None,
             history: EventHistory | None = None) -> list[Item]:
-    global _co2_warned
+    global _co2_warned, _last_collect_ts
     now = time.time() if now is None else now
+    _last_collect_ts = time.time()
     tz = ZoneInfo(tz_name)
     today = datetime.fromtimestamp(now, tz).date()
     items: list[Item] = []
@@ -594,18 +645,185 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
         log.warning("Notifications %s", err)
     items += inbox
 
+    _update_sources(store, cal, trello, history if history is not None else HISTORY, now, bool(err))
+
     items.sort(key=lambda it: (-it.level, it.sort_ts if it.level >= 2 else 0, it.sort_ts))
     return items
 
 
+# ---------------------------------------------------------------- source availability
+_sources_ok: dict[str, bool] = {}
+_last_collect_ts = 0.0
+
+
+def _update_sources(store, cal, trello, hist, now: float, inbox_err: bool) -> None:
+    """Which notification sources are currently trustworthy.
+
+    An item missing while its source is unavailable is NOT treated as cleared.
+    """
+    ha_ok = store is not None and bool(getattr(store, "connected", False))
+    wx_ok = ha_ok and bool(getattr(store, "weather_forecast", None))
+    tr_ok = (trello is not None and bool(getattr(trello, "configured", False))
+             and bool(getattr(trello, "cards", None)) and bool(getattr(trello, "last_ok_ts", 0)))
+    # Trello "unscheduled" / "not on calendar" depend on the calendar contents.
+    if cal is not None and not getattr(cal, "events", None) and not getattr(cal, "last_ok_ts", 0):
+        tr_ok = False
+    det_ok = hist is not None and bool(getattr(hist, "last_ok_ts", 0))
+    inbox_ok = not inbox_err
+    _sources_ok.clear()
+    _sources_ok.update(ha=ha_ok, weather=wx_ok, trello=tr_ok, protect=det_ok, inbox=inbox_ok)
+
+
+def _episode_differs(a: str, b: str) -> bool:
+    a, b = str(a or ""), str(b or "")
+    if a == b:
+        return False
+    try:
+        return abs(float(a) - float(b)) > EPISODE_DRIFT_S
+    except ValueError:
+        return True
+
+
+def evaluate_hidden(items: list[Item], control: "Control | None" = None, now: float | None = None,
+                    sources: dict[str, bool] | None = None) -> tuple[list[Item], list[tuple[Item, dict]]]:
+    """Apply and update per-item Silence / Dismiss records.
+
+    Returns (shown items, [(hidden item, its record)]).
+
+    A record hides the item with the same key (id, plus episode when set). It stops
+    hiding when:
+    - Silence: 2 days have passed since it was silenced;
+    - the condition cleared and happened again ("newly reappears"):
+      * episode items: the same id is present with a different episode;
+      * otherwise: the item was absent for at least CLEAR_GRACE_S while its source
+        was available, and is present again.
+    Absence while the source is unavailable (HA disconnected, Trello snapshot missing,
+    detection history not loaded, inbox unreadable) never counts toward clearing.
+    """
+    c = control or CONTROL
+    now = time.time() if now is None else now
+    src_ok = dict(_sources_ok) if sources is None else dict(sources)
+    c.load()
+    hidden: dict = {k: dict(v) for k, v in (c.data.get("hidden") or {}).items()}
+    before = json.dumps(c.data.get("hidden") or {}, sort_keys=True)
+    legacy = dict(c.data.get("overrides") or {})
+    for k, v in legacy.items():
+        if k not in hidden:
+            v = v or {}
+            hidden[k] = {"mode": "dismiss", "ts": int(v.get("ts") or now), "by": v.get("by", ""),
+                         "level": 3, "legacy_override": True, "id": k.split("|", 1)[0],
+                         "episode": k.split("|", 1)[1] if "|" in k else "",
+                         "last_seen": now, "absent_since": None, "cleared": False}
+
+    by_key = {it.okey: it for it in items}
+    # Record key -> key of the current item it hides. Normally identical; an episode
+    # item whose last_changed drifted by <= EPISODE_DRIFT_S (e.g. HA restart) still
+    # matches its record.
+    match: dict[str, str] = {}
+    for k, rec in hidden.items():
+        if k in by_key:
+            match[k] = k
+            continue
+        if rec.get("episode"):
+            rid = rec.get("id") or k.split("|", 1)[0]
+            for x in items:
+                if x.id == rid and x.episode and not _episode_differs(rec.get("episode"), x.episode) \
+                        and x.okey not in hidden:
+                    match[k] = x.okey
+                    break
+    matched_items = set(match.values())
+    drop: set[str] = set()
+    for k, rec in hidden.items():
+        it = by_key.get(match.get(k, ""))
+        if it is not None:
+            if rec.get("cleared"):
+                # Present again after the condition had cleared: new occurrence.
+                drop.add(k)
+                continue
+            if rec.get("absent_since") is not None or rec.get("absent_paused") is not None:
+                rec["absent_since"] = None
+                rec.pop("absent_paused", None)
+            if now - float(rec.get("last_seen") or 0) >= SEEN_WRITE_S:
+                rec["last_seen"] = now
+            rec.setdefault("id", it.id)
+            if it.episode and not rec.get("episode"):
+                rec["episode"] = it.episode
+            for fld in ("source", "text", "who", "when"):
+                val = getattr(it, fld)
+                if val and rec.get(fld) != val:
+                    rec[fld] = val
+            rec["level"] = it.level
+        else:
+            rid = rec.get("id") or k.split("|", 1)[0]
+            # Episode items: same id present with a different episode = happened again.
+            if rec.get("episode"):
+                newer = [x for x in items if x.id == rid and x.episode and _episode_differs(rec.get("episode"), x.episode)]
+                if newer:
+                    drop.add(k)
+                    continue
+            src = rec.get("source") or ""
+            available = bool(src_ok.get(src, True)) if src else True
+            if not available:
+                if rec.get("absent_since") is not None and rec.get("absent_paused") is None:
+                    rec["absent_paused"] = now
+                continue
+            if rec.get("absent_paused") is not None:
+                paused = max(0.0, now - float(rec.pop("absent_paused")))
+                if rec.get("absent_since") is not None:
+                    rec["absent_since"] = float(rec["absent_since"]) + paused
+            if rec.get("absent_since") is None:
+                start = float(rec.get("last_seen") or 0) or now
+                rec["absent_since"] = min(start, now)
+            if not rec.get("cleared") and now - float(rec["absent_since"]) >= CLEAR_GRACE_S:
+                rec["cleared"] = True
+                rec["cleared_ts"] = now
+            if rec.get("cleared") and now - float(rec.get("cleared_ts") or now) > HIDDEN_KEEP_S:
+                drop.add(k)
+                continue
+        if rec.get("mode") == "silence" and now >= float(rec.get("until") or (float(rec.get("ts") or now) + SILENCE_S)):
+            drop.add(k)
+    for k in drop:
+        hidden.pop(k, None)
+
+    after = json.dumps(hidden, sort_keys=True)
+    if after != before or legacy:
+        c.data["hidden"] = hidden
+        if legacy:
+            c.data["overrides"] = {}
+        try:
+            c.save()
+        except OSError as exc:
+            log.warning("Saving notifications control failed: %s", type(exc).__name__)
+
+    shown: list[Item] = []
+    hid: list[tuple[Item, dict]] = []
+    for it in items:
+        rec = hidden.get(it.okey)
+        if rec is None and it.okey in matched_items:
+            rec = next((hidden[k] for k, mk in match.items() if mk == it.okey and k in hidden), None)
+        if rec is not None:
+            hid.append((it, rec))
+        else:
+            shown.append(it)
+    return shown, hid
+
+
 def visible_items(items: list[Item]) -> tuple[list[Item], list[Item]]:
-    """Split into (shown, overridden level-3 items)."""
-    l3 = {it.okey for it in items if it.level == 3}
-    CONTROL.prune_overrides(l3)
-    ov = CONTROL.overrides()
-    shown = [it for it in items if not (it.level == 3 and it.okey in ov)]
-    hidden = [it for it in items if it.level == 3 and it.okey in ov]
-    return shown, hidden
+    """Split into (shown, hidden items). Hidden = silenced or dismissed."""
+    shown, hid = evaluate_hidden(items)
+    return shown, [it for it, _ in hid]
+
+
+async def track_loop(server) -> None:
+    """Keep silence/dismiss records up to date even when no display is showing n1."""
+    while True:
+        try:
+            visible_items(collect(server.store, server.cal, server.trello, server.config.tz_name))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Notification hidden-state tracking failed: %s", type(exc).__name__)
+        await asyncio.sleep(TRACK_TICK_S)
 
 
 def flashing_active(store, cal, trello, tz_name) -> bool:

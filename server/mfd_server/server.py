@@ -78,6 +78,7 @@ class MFDServer:
             asyncio.create_task(self.notif_history.run(), name="mfd-notif-detections"),
             asyncio.create_task(self._notif_flash_loop(), name="mfd-notif-flash"),
             asyncio.create_task(self.ha_silence.run(self.schedule_broadcast), name="mfd-notif-ha-silence"),
+            asyncio.create_task(notif_mod.track_loop(self), name="mfd-notif-hidden-tracking"),
         ]
 
     async def on_shutdown(self, app: web.Application) -> None:

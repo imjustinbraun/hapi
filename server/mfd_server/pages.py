@@ -1723,7 +1723,7 @@ def build_page_n1(
     if npages > 1:
         parts.append(f"PAGE {pidx + 1}/{npages}")
     if hidden:
-        parts.append(f"{len(hidden)} WARNING OVERRIDE")
+        parts.append(f"{len(hidden)} HIDDEN")
     if notif.CONTROL.silenced:
         parts.append("CHIME SILENCED")
     widgets.append({
