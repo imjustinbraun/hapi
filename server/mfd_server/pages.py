@@ -1527,7 +1527,7 @@ def build_page_g3(store, client_id, tz_name, cameras=(), cal=None, trello=None, 
 # ---------------------------------------------------------------------------
 
 WHO_COLORS: dict[str, tuple[int, int, int]] = {
-    "ELMER": (80, 160, 255),
+    "ELMER": (255, 255, 255),   # Elmer is white (Justin, Dec 21, 2026)
     "ARTHUR": (190, 190, 190),   # Arthur's label is black; drawn gray so it shows on black
     "CHARLES": (255, 120, 190),
     "BUFORD": (255, 150, 40),
