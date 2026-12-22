@@ -302,6 +302,29 @@ def setup_configurator(app: web.Application, server) -> None:
         log.info("Notifications control: %s (configurator)", action)
         return web.json_response(_notif_state(server))
 
+    async def get_party(request: web.Request) -> web.Response:
+        from . import party_mode
+        return web.json_response(party_mode.get_state())
+
+    async def post_party(request: web.Request) -> web.Response:
+        from . import party_mode
+        if request.content_length and request.content_length > MAX_BODY:
+            return web.json_response({"error": "request too large"}, status=413)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return web.json_response({"error": "body must be JSON"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return web.json_response({"error": "body must include boolean enabled"}, status=400)
+        try:
+            st = party_mode.set_enabled(body["enabled"])
+        except OSError as exc:
+            log.error("Saving party mode failed: %s", exc)
+            return web.json_response({"error": "could not write party mode file"}, status=500)
+        pushed = await server.apply_party_mode()
+        st["applied_to"] = pushed
+        return web.json_response(st)
+
     app.middlewares.append(configurator_guard)
     app.router.add_get("/configurator", redirect)
     app.router.add_get("/configurator/", page)
@@ -309,3 +332,5 @@ def setup_configurator(app: web.Application, server) -> None:
     app.router.add_post("/configurator/api/rotations", post_rotations)
     app.router.add_get("/configurator/api/notifications", get_notifications)
     app.router.add_post("/configurator/api/notifications", post_notifications)
+    app.router.add_get("/configurator/api/party", get_party)
+    app.router.add_post("/configurator/api/party", post_party)

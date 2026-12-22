@@ -1,0 +1,1189 @@
+"""HAL 9000 / USS Discovery Party Mode renderer for MFD Display Server.
+
+Renders live MFD page data (produced by pages.build_page) into 1920x1080
+RGB565LE zlib-compressed buffers plus reveal/blink animation descriptors
+consumed by mfd-client's hal_page widget. Normal 767 EFIS mode does not
+call this module.
+"""
+from __future__ import annotations
+
+import hashlib
+import threading
+import logging
+import math
+import textwrap
+import time
+import zlib
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+log = logging.getLogger("mfd.hal")
+
+W, H = 1920, 1080
+_FONTS_DIR = Path(__file__).with_name("fonts")
+ALDRICH = str(_FONTS_DIR / "Aldrich-Regular.ttf")
+MONO = str(_FONTS_DIR / "SpaceMono-Regular.ttf")
+MONOB = str(_FONTS_DIR / "SpaceMono-Bold.ttf")
+
+_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+_bg_img_cache: dict[str, Image.Image] = {}
+_bg_z_cache: dict[str, bytes] = {}
+
+
+def F(path: str, size: int) -> ImageFont.FreeTypeFont:
+    k = (path, size)
+    f = _font_cache.get(k)
+    if f is None:
+        f = ImageFont.truetype(path, size)
+        _font_cache[k] = f
+    return f
+
+
+def hex2rgb(h: str) -> tuple[int, int, int]:
+    h = h.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def mix(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+PAL: dict[str, dict[str, str]] = {
+    "teal":  dict(edge="#25597a", ctr="#4aa3d0", ink="#d6f4fb", dim="#a9dcef", plate="#e3f2f7", ptxt="#2a5f7c", line="#bfe9f5"),
+    "blue":  dict(edge="#1a3a68", ctr="#5d8fd3", ink="#e9eef7", dim="#bfd0ea", plate="#e6ecf5", ptxt="#23406f", line="#c9d8ef"),
+    "mauve": dict(edge="#432e46", ctr="#7d5880", ink="#efe4f0", dim="#cdb6cf", plate="#e6dde8", ptxt="#5a3c5d", line="#dcc9de"),
+    "red":   dict(edge="#551224", ctr="#9a2342", ink="#fbd3de", dim="#e9a9ba", plate="#f6e3e8", ptxt="#6e1a2e", line="#f0bcc9"),
+    "royal": dict(edge="#172a86", ctr="#2438ad", ink="#e2e6f6", dim="#b3bce4", plate="#e4e7f4", ptxt="#1d2f86", line="#c5cbee"),
+}
+
+# Calendar person colours (recognisable, adapted to Discovery ground)
+PERSON_RGB: dict[tuple[int, int, int], str] = {
+    (255, 105, 180): "#ff8cc8",  # Ale pink
+    (70, 210, 90):   "#6fe08a",  # CharterCaptain green
+    (90, 150, 255):  "#8fb8ff",  # JB personal blue
+    (255, 220, 40):  "#ffe066",  # Ripple yellow
+    (220, 80, 180):  "#f08ad0",  # Holiday
+    (200, 200, 200): "#e9eef7",  # Shared
+}
+
+PERSON_NAME: dict[str, str] = {
+    "ALE": "#ff8cc8",
+    "CHARTERCAPTAIN": "#6fe08a",
+    "CHTR CAPT": "#6fe08a",
+    "JUSTIN": "#8fb8ff",
+    "PERSONAL": "#8fb8ff",
+    "RIPPLE": "#ffe066",
+    "HOLIDAY": "#f08ad0",
+}
+
+# Trello owner chip colours (Justin's exact palette)
+OWNER: dict[str, tuple[str, str]] = {
+    "ELMER":     ("#f2f2f2", "#2a2a2a"),
+    "CHARLES":   ("#e8453c", "#ffffff"),
+    "ARTHUR":    ("#9a9a9a", "#1a1a1a"),
+    "EUGENE":    ("#4f7fe8", "#ffffff"),
+    "BUFORD":    ("#45c46a", "#0d2a14"),
+    "LEROY":     ("#f39a2e", "#2a1a05"),
+    "CLIFFORD":  ("#9a6432", "#ffffff"),
+    "HENRY":     ("#a064d8", "#ffffff"),
+    "ROUTINE":   ("#7fd0ff", "#0a2a3a"),
+    "IMPORTANT": ("#a3122a", "#ffffff"),
+    "JUSTIN":    ("#8fb8ff", "#0d1f45"),
+    "ALE":       ("#ff8cc8", "#3a0f28"),
+}
+
+LISTCOL: dict[str, str] = {
+    "TODAY": "#7df0a0",
+    "DOING": "#ffd070",
+    "THIS WEEK": "#7fe8f0",
+    "BLOCKED": "#ff8a8a",
+    "DONE THIS WEEK": "#8fe0b8",
+}
+
+# Readable names for d1 short motion/door sensor codes
+MOTION_NAMES: dict[str, str] = {
+    "ALE":     "ALE OFFICE",
+    "FD":      "FRONT DOOR",
+    "LR":      "LIVING RM",
+    "LR F":    "LR FRONT",
+    "LR B":    "LR BACK",
+    "DIN WIN": "DINING WIN",
+    "K DR":    "KITCHEN DR",
+    "COFFEE":  "COFFEE BAR",
+    "OF DR":   "OFFICE DR",
+    "OF WIN":  "OFFICE WIN",
+    "SUN DR":  "SUNROOM DR",
+}
+
+
+def img_to_rgb565_zlib(img: Image.Image, level: int = 3) -> bytes:
+    """Convert 1920x1080 RGB PIL image to zlib-compressed RGB565LE bytes."""
+    a = np.asarray(img, dtype=np.uint16)
+    rgb565 = ((a[:, :, 0] & 0xF8) << 8) | ((a[:, :, 1] & 0xFC) << 3) | (a[:, :, 2] >> 3)
+    return zlib.compress(rgb565.astype("<u2").tobytes(), level)
+
+
+def get_background_img(pal: str) -> Image.Image:
+    im = _bg_img_cache.get(pal)
+    if im is not None:
+        return im
+    p = PAL[pal]
+    e = np.array(hex2rgb(p["edge"]), dtype=np.float32)
+    c = np.array(hex2rgb(p["ctr"]), dtype=np.float32)
+    # Compute smooth radial vignette at 1/4 res (480x270, <1 MB RAM) then upscale
+    sw, sh = W // 4, H // 4
+    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
+    dx = (xx - sw * 0.5) / (sw * 0.62)
+    dy = (yy - sh * 0.46) / (sh * 0.70)
+    r = np.sqrt(dx * dx + dy * dy)
+    t = np.clip(1.0 - r, 0.0, 1.0) ** 1.3
+    small = np.clip(e[None, None, :] * (1.0 - t[..., None]) + c[None, None, :] * t[..., None], 0, 255).astype(np.uint8)
+    im = Image.fromarray(small, "RGB").resize((W, H), Image.Resampling.BILINEAR)
+    # Subtle CRT scanlines every 4 rows in uint8 (~6 MB)
+    arr = np.array(im, dtype=np.uint8)
+    arr[0::4] = (arr[0::4].astype(np.uint16) * 247 >> 8).astype(np.uint8)
+    im = Image.fromarray(arr, "RGB")
+    _bg_img_cache[pal] = im
+    return im
+
+
+def get_background_zlib(pal: str) -> bytes:
+    if pal not in PAL:
+        pal = "teal"
+    z = _bg_z_cache.get(pal)
+    if z is None:
+        z = img_to_rgb565_zlib(get_background_img(pal), level=4)
+        _bg_z_cache[pal] = z
+    return z
+
+
+def spaced_len(d: ImageDraw.ImageDraw, s: str, font: ImageFont.FreeTypeFont, sp: float) -> float:
+    if not s:
+        return 0.0
+    return sum(d.textlength(ch, font=font) for ch in s) + sp * (len(s) - 1)
+
+
+def stext(d: ImageDraw.ImageDraw, xy: tuple[float, float], s: str, font: ImageFont.FreeTypeFont,
+          fill: Any, sp: float = 0, anchor: str = "la") -> float:
+    x, y = xy
+    total = spaced_len(d, s, font, sp)
+    if anchor[0] == "m":
+        x -= total / 2
+    elif anchor[0] == "r":
+        x -= total
+    va = anchor[1]
+    for ch in s:
+        d.text((x, y), ch, font=font, fill=fill, anchor="l" + va)
+        x += d.textlength(ch, font=font) + sp
+    return total
+
+
+def plate(d: ImageDraw.ImageDraw, box: tuple[float, float, float, float], fill: Any,
+          radius: int = 10, outline: Any = None, width: int = 2) -> None:
+    d.rounded_rectangle(box, radius=radius, fill=fill, outline=outline, width=width)
+
+
+def plate_label(d: ImageDraw.ImageDraw, cx: float, cy: float, s: str, font: ImageFont.FreeTypeFont,
+                fill: Any, txt: Any, sp: float = 3, padx: int = 18, pady: int = 8,
+                radius: int = 8, anchor: str = "mm") -> tuple[int, int, int, int]:
+    w = spaced_len(d, s, font, sp)
+    asc, desc = font.getmetrics()
+    h = asc + desc
+    if anchor[0] == "m":
+        x0 = cx - w / 2 - padx
+    elif anchor[0] == "r":
+        x0 = cx - w - 2 * padx
+    else:
+        x0 = cx
+    if anchor[1] == "m":
+        y0 = cy - h / 2 - pady
+    else:
+        y0 = cy
+    box = (int(x0), int(y0), int(x0 + w + 2 * padx), int(y0 + h + 2 * pady))
+    plate(d, box, fill, radius)
+    stext(d, ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), s, font, txt, sp, "mm")
+    return box
+
+
+def hline(d: ImageDraw.ImageDraw, x0: float, x1: float, y: float, col: Any, w: int = 2) -> None:
+    d.line((x0, y, x1, y), fill=col, width=w)
+
+
+def owner_chip(d: ImageDraw.ImageDraw, x: float, y: float, label: str, h: int = 30, size: int = 18) -> float:
+    bg, fg = OWNER.get(label.upper(), ("#dddddd", "#222222"))
+    fnt = F(ALDRICH, size)
+    w = spaced_len(d, label.upper(), fnt, 2) + 22
+    d.rounded_rectangle((x, y - h / 2, x + w, y + h / 2), 6, fill=bg)
+    stext(d, (x + 11, y), label.upper(), fnt, fg, 2, "lm")
+    return w
+
+
+def pcol(c: Any) -> str:
+    if isinstance(c, (list, tuple)) and len(c) == 3:
+        return PERSON_RGB.get((int(c[0]), int(c[1]), int(c[2])), "#e9eef7")
+    if isinstance(c, str):
+        return PERSON_NAME.get(c.upper(), "#e9eef7")
+    return "#e9eef7"
+
+
+def hm(m: int) -> str:
+    return f"{m // 60:02d}{m % 60:02d}"
+
+
+def wrap(s: str, n: int) -> list[str]:
+    return textwrap.wrap(s, n, break_long_words=True) or [""]
+
+
+def _rev(x: int, y: int, w: int, h: int, t0: int, dur: int, d: int = 1) -> dict:
+    x = max(0, min(W - 1, int(x)))
+    y = max(0, min(H - 1, int(y)))
+    w = max(1, min(W - x, int(w)))
+    h = max(1, min(H - y, int(h)))
+    return {"x": x, "y": y, "w": w, "h": h, "t0": int(t0), "dur": int(dur), "dir": int(d)}
+
+
+def _blk(box: tuple[int, int, int, int], t0: int, burst: int, period: int,
+         idle_burst: int, dim: int, seed: int) -> dict:
+    x0, y0, x1, y1 = box
+    x0 = max(0, min(W - 1, int(x0) - 2))
+    y0 = max(0, min(H - 1, int(y0) - 2))
+    w = max(1, min(W - x0, int(x1 - x0) + 4))
+    h = max(1, min(H - y0, int(y1 - y0) + 4))
+    return {
+        "x": x0, "y": y0, "w": w, "h": h,
+        "t0": int(t0), "burst": int(burst), "period": int(period),
+        "idle_burst": int(idle_burst), "dim": int(dim), "seed": int(seed),
+    }
+
+
+def _header(d: ImageDraw.ImageDraw, P: dict[str, str], caption: str, plate_txt: str,
+            title: str, left1: str, right1: str, left2: str = "", right2: str = "",
+            reveals: list[dict] | None = None, blinks: list[dict] | None = None,
+            seed: int = 3) -> None:
+    ink, dim = P["ink"], P["dim"]
+    stext(d, (960, 62), caption, F(ALDRICH, 20), dim, 7, "ms")
+    pbox = plate_label(d, 960, 112, plate_txt, F(ALDRICH, 34), P["plate"], P["ptxt"], sp=6, padx=22, pady=6)
+    stext(d, (960, 204), title, F(ALDRICH, 84), ink, 34, "mm")
+    if left1:
+        stext(d, (70, 62), left1, F(MONO, 24), dim, 3, "lm")
+    if left2:
+        stext(d, (70, 96), left2, F(MONO, 20), dim, 3, "lm")
+    if right1:
+        stext(d, (1850, 62), right1, F(MONO, 24), dim, 3, "rm")
+    if right2:
+        stext(d, (1850, 96), right2, F(MONO, 20), dim, 3, "rm")
+    if reveals is not None:
+        reveals.append(_rev(0, 0, W, 248, 0, 280, 0))
+    if blinks is not None:
+        blinks.append(_blk(pbox, 0, 1200, 4800, 450, 25, seed))
+
+
+def _footer_text(ftr: dict | None) -> str:
+    if not ftr:
+        return ""
+    chips = ftr.get("chips") or []
+    s = "   ".join(f"{c['name']} {'OK' if c.get('state') == 'ok' else str(c.get('state', '')).upper()}" for c in chips)
+    right = str(ftr.get("right", "")).upper()
+    return (s + "   " + right).strip()
+
+
+def _local_clock_str(tz_name: str) -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        now = datetime.now(ZoneInfo(tz_name))
+        return now.strftime("%a %m/%d  %H:%M %Z").upper()
+    except Exception:
+        return time.strftime("%a %m/%d  %H:%M").upper()
+
+
+# =========================================================================
+# d1: House Systems (teal)
+# =========================================================================
+def _render_d1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "teal"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    hdr = Wd.get("hdr") or {}
+    out = hdr.get("outdoor") or {}
+    pg = hdr.get("page") or {"i": 1, "n": 1}
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  ENVIRONMENTAL CONTROL",
+        "HS 01", "HOUSE",
+        "OUT " + str(out.get("value", "--")).replace("°", " "),
+        _local_clock_str(tz_name),
+        left2="SRC " + str(out.get("src", "")),
+        right2=f"PAGE {int(pg.get('i', 1)):02d}/{int(pg.get('n', 1)):02d}",
+        reveals=reveals, blinks=blinks, seed=11,
+    )
+
+    rooms = [Wd[f"rm_{i}"] for i in range(12) if f"rm_{i}" in Wd]
+    pwr = [Wd[f"pwr_{i}"] for i in range(11) if f"pwr_{i}" in Wd]
+    st_list = [Wd[k] for k in ("st_furnace", "st_hum", "st_lock") if k in Wd]
+
+    # Left: Room readout table
+    x0, x1 = 70, 645
+    top = 280
+    stext(d, (x0, top), "ZONE TEMPERATURE / HUMIDITY", F(MONO, 22), dim, 3, "lm")
+    hline(d, x0, x1, top + 22, line, 2)
+    cols_x = [470, 560]
+    stext(d, (cols_x[0], top + 44), "TEMP", F(MONO, 18), dim, 2, "rm")
+    stext(d, (cols_x[1], top + 44), "RH%", F(MONO, 18), dim, 2, "rm")
+    stext(d, (x1, top + 44), "AIR", F(MONO, 18), dim, 2, "rm")
+    reveals.append(_rev(x0 - 4, top - 16, x1 - x0 + 10, 74, 350, 260, 1))
+
+    y = top + 76
+    rh_pitch = 31
+    for i, r in enumerate(rooms):
+        lab = f"{i + 1:02d} {r.get('label', '')}"
+        tcol = "#ffe2a6" if r.get("color") == "amber" else ink
+        hcol = "#ffe2a6" if r.get("color2") == "amber" else ink
+        stext(d, (x0, y), lab, F(MONO, 25), ink, 2, "lm")
+        stext(d, (cols_x[0], y), str(r.get("val", "--")), F(MONO, 25), tcol, 2, "rm")
+        stext(d, (cols_x[1], y), str(r.get("val2", "")).rstrip("%"), F(MONO, 25), hcol, 2, "rm")
+        if r.get("sub"):
+            sub = str(r["sub"]).replace("ug", "").replace("CO2 ", "C")
+            stext(d, (x1, y), sub, F(MONO, 15), dim, 1, "rm")
+        reveals.append(_rev(x0 - 4, y - 15, x1 - x0 + 10, 31, 650 + i * 140, 200, 1))
+        y += rh_pitch
+    hline(d, x0, x1, y + 4, line, 2)
+    reveals.append(_rev(x0, y + 2, x1 - x0 + 2, 6, 650 + len(rooms) * 140, 220, 1))
+
+    # Centre: Gaia House Schematic
+    R = {r.get("label", ""): r for r in rooms}
+    cx0, cx1 = 710, 1235
+    stext(d, ((cx0 + cx1) // 2, 280), "GAIA  HOUSE  SCHEMATIC", F(MONO, 22), dim, 3, "mm")
+    floors = [
+        ("ATTIC", 322, 392, [("ATTIC", cx0 + 120, cx1 - 120)]),
+        ("UPPER", 404, 522, [("SW GUEST", cx0, cx0 + 130), ("UP BATH", cx0 + 130, cx0 + 245), ("MASTER BED", cx0 + 245, cx0 + 390), ("SE GUEST", cx0 + 390, cx1)]),
+        ("MAIN",  534, 652, [("LIVING RM", cx0, cx0 + 114), ("DINING", cx0 + 114, cx0 + 216), ("KITCHEN", cx0 + 216, cx0 + 318), ("OFFICE", cx0 + 318, cx0 + 420), ("SUNROOM", cx0 + 420, cx1)]),
+        ("LOWER", 664, 770, [("BASEMENT", cx0, cx0 + 335), ("GARAGE", cx0 + 335, cx1)]),
+    ]
+    d.line((cx0 - 20, 322, (cx0 + cx1) // 2, 296), fill=line, width=2)
+    d.line(((cx0 + cx1) // 2, 296, cx1 + 20, 322), fill=line, width=2)
+    for _, y0, y1, cells in floors:
+        d.rectangle((cx0, y0, cx1, y1), outline=line, width=2)
+        for _, a, _ in cells[1:]:
+            d.line((a, y0, a, y1), fill=line, width=2)
+        for lab, a, b in cells:
+            r = R.get(lab)
+            if not r:
+                continue
+            mx = (a + b) / 2
+            my = (y0 + y1) / 2
+            stext(d, (mx, my - 26), lab, F(ALDRICH, 14), dim, 2, "mm")
+            tcol = "#ffe2a6" if r.get("color") == "amber" else ink
+            stext(d, (mx, my + 2), str(r.get("val", "--")), F(MONO, 26), tcol, 2, "mm")
+            hcol = "#ffe2a6" if r.get("color2") == "amber" else dim
+            stext(d, (mx, my + 30), str(r.get("val2", "")), F(MONO, 17), hcol, 2, "mm")
+    reveals.append(_rev(cx0 - 24, 262, cx1 - cx0 + 48, 516, 1100, 1500, 2))
+
+    # Right: Power Distribution
+    rx0, rx1 = 1295, 1850
+    stext(d, (rx0, top), "POWER DISTRIBUTION", F(MONO, 22), dim, 3, "lm")
+    hline(d, rx0, rx1, top + 22, line, 2)
+    stext(d, (rx1, top + 44), "WATTS", F(MONO, 18), dim, 2, "rm")
+    reveals.append(_rev(rx0 - 4, top - 16, rx1 - rx0 + 10, 74, 350, 260, 1))
+    y = top + 76
+    for i, p in enumerate(pwr):
+        v = str(p.get("val", "0")).replace(",", "")
+        col = ink if p.get("color") != "gray" else dim
+        stext(d, (rx0, y), f"P{i:02d} {p.get('label', '')}", F(MONO, 25), ink, 2, "lm")
+        stext(d, (rx1, y), v, F(MONO, 25), col, 2, "rm")
+        reveals.append(_rev(rx0 - 4, y - 15, rx1 - rx0 + 10, 31, 650 + i * 140, 200, 1))
+        y += rh_pitch
+    hline(d, rx0, rx1, y + 4, line, 2)
+    reveals.append(_rev(rx0, y + 2, rx1 - rx0 + 2, 6, 650 + len(pwr) * 140, 220, 1))
+
+    # System Status annunciator plates
+    ys = y + 26
+    stext(d, (rx0, ys), "SYSTEM STATUS", F(MONO, 22), dim, 3, "lm")
+    reveals.append(_rev(rx0 - 4, ys - 14, 320, 28, 2400, 200, 1))
+    for j, s in enumerate(st_list):
+        yy = ys + 32 + j * 42
+        on = s.get("state") == "on"
+        lab = f"{s.get('text', '')}  {s.get('text2', '')}".strip()
+        fnt = F(ALDRICH, 24)
+        pbox = plate_label(d, rx0, yy, lab, fnt, P["plate"], P["ptxt"], sp=3, padx=14, pady=3, anchor="lm")
+        stext(d, (rx1, yy), "ON" if on else "OFF", F(MONO, 24), ink if on else dim, 3, "rm")
+        t0 = 2600 + j * 220
+        reveals.append(_rev(rx0 - 4, yy - 22, rx1 - rx0 + 10, 44, t0, 180, 0))
+        blinks.append(_blk(pbox, t0, 1400, 5200 + j * 1300, 500, 25, 20 + j))
+
+    # Bottom left: DOORS / MOTION with readable names
+    dx0 = 70
+    stext(d, (dx0, 796), "DOORS / MOTION", F(MONO, 20), dim, 2, "lm")
+    reveals.append(_rev(dx0 - 4, 782, 320, 28, 3000, 220, 1))
+    mot: list[dict] = []
+    for w in widgets:
+        if w.get("type") == "motionstack":
+            mot.extend(w.get("items") or [])
+    for j, m in enumerate(mot[:12]):
+        col_i = j % 3
+        row_i = j // 3
+        xx = dx0 + col_i * 198
+        yy = 830 + row_i * 34
+        active = m.get("state") != "clear"
+        raw_name = str(m.get("text", "")).upper()
+        name = MOTION_NAMES.get(raw_name, raw_name)
+        stext(d, (xx, yy), name, F(MONO, 17), "#ffe2a6" if active else dim, 1, "lm")
+        stext(d, (xx + 184, yy), "ACT" if active else "CLR", F(MONO, 17), "#ffe2a6" if active else dim, 1, "rm")
+        reveals.append(_rev(xx - 2, yy - 14, 190, 28, 3200 + j * 80, 160, 1))
+
+    # Bottom centre: Furnace thin line plot
+    fc = Wd.get("furnace_chart")
+    if fc and fc.get("bars"):
+        gx0, gx1, gy0, gy1 = 700, 1235, 1008, 862
+        stext(d, (gx0, 796), str(fc.get("title", "GAS FURNACE USE")), F(MONO, 20), dim, 2, "lm")
+        d.line((gx0, gy0, gx1, gy0), fill=line, width=2)
+        d.line((gx0, gy0, gx0, gy1), fill=line, width=2)
+        bars = fc["bars"]
+        vmax = max(0.5, max(float(b.get("v", 0)) for b in bars) * 1.15)
+        pts = []
+        n_b = max(1, len(bars) - 1)
+        for i, b in enumerate(bars):
+            x = gx0 + 20 + i * (gx1 - gx0 - 30) / n_b
+            y_pt = gy0 - float(b.get("v", 0)) / vmax * (gy0 - gy1)
+            pts.append((x, y_pt, b))
+        for i in range(len(pts) - 1):
+            d.line((pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]), fill=ink, width=2)
+        for i, (x, y_pt, b) in enumerate(pts):
+            col = "#ffe2a6" if b.get("c") == "amber" else ink
+            d.ellipse((x - 4, y_pt - 4, x + 4, y_pt + 4), outline=col, width=2)
+            if b.get("c") == "amber" or i == len(pts) - 1:
+                stext(d, (x, y_pt - 12), f"{float(b.get('v', 0)):.1f}", F(MONO, 15), col, 1, "ms")
+            if i % 2 == 0:
+                stext(d, (x, gy0 + 8), str(b.get("label", "")), F(MONO, 14), dim, 0, "ma")
+        stext(d, (gx0 - 8, gy1), f"{vmax:.0f}H", F(MONO, 14), dim, 0, "rm")
+        reveals.append(_rev(gx0 - 46, 780, gx1 - gx0 + 60, 260, 3200, 1100, 1))
+
+    # Bottom right: 6-Day Weather Forecast
+    wx = Wd.get("wx_fc")
+    if wx and wx.get("days"):
+        wx0 = 1295
+        stext(d, (wx0, 888), "6-DAY WEATHER FORECAST", F(MONO, 20), dim, 2, "lm")
+        cw = 93
+        for i, dy in enumerate(wx["days"][:6]):
+            x = wx0 + i * cw
+            col = "#ffe2a6" if dy.get("c") == "amber" else ink
+            stext(d, (x, 920), str(dy.get("day", "")), F(ALDRICH, 23), col, 3, "lm")
+            stext(d, (x, 950), str(dy.get("cond", ""))[:9], F(MONO, 14), dim, 0, "lm")
+            stext(d, (x, 978), "HI" + str(dy.get("hi", "")).replace("°", ""), F(MONO, 23), col, 2, "lm")
+            stext(d, (x, 1008), str(dy.get("lo", "")).replace("°", "").replace("LO ", "LO"), F(MONO, 19), col, 1, "lm")
+            reveals.append(_rev(x - 2, 874, cw, 152, 3400 + i * 130, 220, 1))
+
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (1850, 1056), ft, F(MONO, 17), dim, 2, "rm")
+        reveals.append(_rev(900, 1038, 960, 38, 4200, 300, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# g1: Calendar Agenda (blue)
+# =========================================================================
+def _render_g1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "blue"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    hdr = Wd.get("hdr") or {}
+    out = hdr.get("outdoor") or {}
+    pg = hdr.get("page") or {"i": 1, "n": 1}
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  CALENDAR",
+        "CAL 01", "AGENDA",
+        "OUT " + str(out.get("value", "--")).replace("°", " "),
+        _local_clock_str(tz_name),
+        right2=f"PAGE {int(pg.get('i', 1)):02d}/{int(pg.get('n', 1)):02d}",
+        reveals=reveals, blinks=blinks, seed=13,
+    )
+
+    tbl = Wd.get("cal_tbl") or {}
+    x0, x1 = 80, 1840
+    y = 282
+    stext(d, (x0, y), str(tbl.get("title", "NEXT 7 DAYS")), F(MONO, 21), dim, 2, "lm")
+    hline(d, x0, x1, y + 20, line, 2)
+    stext(d, (x0, y + 44), "NO", F(MONO, 18), dim, 2, "lm")
+    stext(d, (x0 + 68, y + 44), "DATE", F(MONO, 18), dim, 2, "lm")
+    stext(d, (x0 + 260, y + 44), "TIME", F(MONO, 18), dim, 2, "lm")
+    stext(d, (x0 + 505, y + 44), "EVENT", F(MONO, 18), dim, 2, "lm")
+    stext(d, (x1, y + 44), "CAL", F(MONO, 18), dim, 2, "rm")
+    reveals.append(_rev(x0 - 4, y - 16, x1 - x0 + 10, 74, 350, 260, 1))
+
+    rows = tbl.get("rows") or []
+    yy = y + 80
+    pitch = 37
+    for i, r in enumerate(rows[:18]):
+        cells = r.get("cells") or {}
+        day_t = str((cells.get("day") or {}).get("t", "")).upper()
+        day_c = "#7df0a0" if (cells.get("day") or {}).get("c") == "green" else dim
+        time_t = str((cells.get("time") or {}).get("t", "")).upper()
+        title_t = str((cells.get("title") or {}).get("t", "")).upper()[:46]
+        cal_t = str((cells.get("cal") or {}).get("t", "")).upper()
+        cal_col = pcol(cal_t)
+
+        stext(d, (x0, yy), f"{i + 1:02d}", F(MONO, 22), dim, 2, "lm")
+        stext(d, (x0 + 68, yy), day_t, F(ALDRICH, 20), day_c, 3, "lm")
+        stext(d, (x0 + 260, yy), time_t, F(MONO, 22), "#ffe2a6" if time_t != "ALL DAY" else dim, 1, "lm")
+        d.rounded_rectangle((x0 + 480, yy - 11, x0 + 492, yy + 11), 3, fill=cal_col)
+        stext(d, (x0 + 505, yy), title_t, F(MONO, 22), ink, 1, "lm")
+        stext(d, (x1, yy), cal_t, F(ALDRICH, 19), cal_col, 3, "rm")
+        reveals.append(_rev(x0 - 4, yy - 17, x1 - x0 + 10, 35, 650 + i * 160, 220, 1))
+        yy += pitch
+
+    hline(d, x0, x1, yy - 2, line, 2)
+    reveals.append(_rev(x0, yy - 4, x1 - x0 + 2, 6, 650 + len(rows[:18]) * 160, 220, 1))
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (x1, 1054), ft, F(MONO, 17), dim, 2, "rm")
+        reveals.append(_rev(900, 1036, 960, 38, 3800, 280, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# g2: Calendar Today (blue) — with short titles in timeline lanes!
+# =========================================================================
+def _render_g2(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "blue"
+    P = PAL[pal]
+    w = widgets[0]
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  CALENDAR",
+        "CAL 02", "TODAY",
+        _local_clock_str(tz_name)[:9],
+        str(w.get("footer_right", "")).split("·")[0].strip() or _local_clock_str(tz_name),
+        reveals=reveals, blinks=blinks, seed=17,
+    )
+
+    # Legend
+    lx = 70
+    for it in w.get("columns") or []:
+        c = pcol(it.get("color"))
+        d.rounded_rectangle((lx, 249, lx + 34, 275), 5, fill=c)
+        lab = str(it.get("label", ""))
+        stext(d, (lx + 46, 262), lab, F(ALDRICH, 20), ink, 3, "lm")
+        lx += 46 + int(spaced_len(d, lab, F(ALDRICH, 20), 3)) + 44
+    reveals.append(_rev(66, 244, 1200, 38, 320, 260, 1))
+
+    # Left: Chronological log
+    evs = sorted(w.get("events") or [], key=lambda e: e.get("start_min", 0))
+    x0 = 70
+    y = 320
+    stext(d, (x0, y), "CHRONOLOGICAL LOG", F(MONO, 22), dim, 3, "lm")
+    hline(d, x0, x0 + 810, y + 20, line, 2)
+    reveals.append(_rev(x0 - 4, y - 16, 820, 42, 450, 240, 1))
+
+    f = F(MONO, 25)
+    yy = y + 56
+    for idx, e in enumerate(evs):
+        if yy > 990:
+            break
+        lines = wrap(f"{idx + 1:02d} " + str(e.get("title", "")).upper(), 27)
+        s = f"{hm(e['start_min'])}-{hm(e['end_min'])}"
+        stext(d, (x0, yy), s, f, dim, 2, "lm")
+        d.rounded_rectangle((x0 + 245, yy - 12, x0 + 257, yy + 12), 3, fill=pcol(e.get("color")))
+        for k, ln in enumerate(lines[:2]):
+            stext(d, (x0 + 276, yy + k * 30), ln, f, ink, 2, "lm")
+        row_h = 30 * min(2, len(lines)) + 14
+        reveals.append(_rev(x0 - 4, yy - 16, 820, row_h, 750 + idx * 190, 220, 1))
+        yy += row_h
+
+    if not evs:
+        stext(d, (x0, yy), "NO SCHEDULED EVENTS TODAY", F(MONO, 24), dim, 2, "lm")
+        reveals.append(_rev(x0 - 4, yy - 16, 600, 34, 800, 220, 1))
+
+    # Right: vertical day scale + person lanes WITH short titles!
+    tx = 985
+    top, bot = 330, 1000
+    s0 = int(w.get("start_min", 240))
+    s1 = int(w.get("end_min", 1380))
+    span = max(60, s1 - s0)
+
+    def Y(m: int) -> float:
+        return top + (m - s0) / span * (bot - top)
+
+    d.line((tx, top, tx, bot), fill=line, width=2)
+    for h in range(4, 24, 2):
+        m = h * 60
+        if s0 <= m <= s1:
+            yy2 = Y(m)
+            d.line((tx - 10, yy2, tx, yy2), fill=line, width=2)
+            stext(d, (tx - 18, yy2), f"{h:02d}00", F(MONO, 17), dim, 1, "rm")
+    reveals.append(_rev(tx - 80, top - 16, 90, bot - top + 32, 900, 750, 2))
+
+    cols = w.get("columns") or []
+    lane_w = 212
+    for ci, c in enumerate(cols[:4]):
+        lx = tx + 46 + ci * lane_w
+        lab = {"CHARTERCAPTAIN": "CHTR CAPT", "PERSONAL": "PERSONAL"}.get(str(c.get("label", "")), str(c.get("label", "")))
+        fnt = F(ALDRICH, 19)
+        pw = spaced_len(d, lab, fnt, 3) + 26
+        cc = pcol(c.get("color"))
+        d.rounded_rectangle((lx, 284, lx + pw, 318), 6, outline=cc, width=2)
+        stext(d, (lx + 13, 301), lab, fnt, cc, 3, "lm")
+        if c.get("empty"):
+            stext(d, (lx, 350), "----", F(MONO, 20), dim, 2, "la")
+        reveals.append(_rev(lx - 2, 282, lane_w, 86, 1300 + ci * 140, 240, 1))
+
+    # Track last label Y per lane to avoid overlapping short titles
+    lane_last_y: dict[int, float] = {}
+    for j, e in enumerate(evs):
+        ci = int(e.get("col", 0))
+        if ci >= 4:
+            continue
+        lx = tx + 46 + ci * lane_w
+        y0, y1 = Y(e["start_min"]), max(Y(e["start_min"]) + 10, Y(e["end_min"]))
+        cc = pcol(e.get("color"))
+        d.line((lx, y0, lx, y1), fill=cc, width=5)
+        d.line((lx - 8, y0, lx + 8, y0), fill=cc, width=2)
+        d.line((lx - 8, y1, lx + 8, y1), fill=cc, width=2)
+        # Show short title right beside the span (fixing round-2 weak spot!)
+        ly = max(y0 - 2, lane_last_y.get(ci, -100.0) + 18)
+        short = str(e.get("title", "")).upper()[:15]
+        stext(d, (lx + 12, ly), f"{j + 1:02d} {short}", F(MONO, 14), cc, 0, "la")
+        lane_last_y[ci] = ly
+        reveals.append(_rev(lx - 10, int(min(y0, ly)) - 4, lane_w - 4, int(max(y1, ly + 18) - min(y0, ly)) + 10, 1800 + j * 140, 280, 2))
+
+    stext(d, (1850, 1052), str(w.get("footer_right", "")), F(MONO, 17), dim, 2, "rm")
+    reveals.append(_rev(1200, 1034, 660, 38, 3200, 250, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# g3: Calendar Week (royal) — improved wrapping & zero column collisions!
+# =========================================================================
+def _render_g3(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "royal"
+    P = PAL[pal]
+    w = widgets[0]
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    cols = w.get("columns") or []
+    rng_txt = f"{cols[0]['label']} - {cols[-1]['label']}" if len(cols) >= 2 else _local_clock_str(tz_name)[:9]
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  CALENDAR",
+        "CAL 03", "WEEK",
+        rng_txt,
+        str(w.get("footer_right", "")).split("·")[0].strip() or _local_clock_str(tz_name),
+        reveals=reveals, blinks=blinks, seed=19,
+    )
+
+    lx = 70
+    for it in w.get("legend") or []:
+        c = pcol(it.get("color"))
+        d.rounded_rectangle((lx, 249, lx + 34, 275), 5, fill=c)
+        lab = str(it.get("label", ""))
+        stext(d, (lx + 46, 262), lab, F(ALDRICH, 20), ink, 3, "lm")
+        lx += 46 + int(spaced_len(d, lab, F(ALDRICH, 20), 3)) + 44
+    reveals.append(_rev(66, 244, 1200, 38, 320, 260, 1))
+
+    x0, x1 = 46, 1874
+    cw = (x1 - x0) / 7.0
+    top = 300
+    div_col = mix(hex2rgb(P["edge"]), hex2rgb(line), 0.35)
+    for ci, c in enumerate(cols[:7]):
+        cx = x0 + ci * cw
+        lab = str(c.get("label", ""))
+        fnt = F(ALDRICH, 25)
+        if c.get("today"):
+            tbox = plate_label(d, cx + cw / 2, 318, lab, fnt, P["plate"], P["ptxt"], sp=4, padx=16, pady=4)
+            blinks.append(_blk(tbox, 500, 1100, 6000, 400, 25, 41))
+        else:
+            stext(d, (cx + cw / 2, 318), lab, fnt, ink, 4, "mm")
+        if ci > 0:
+            d.line((cx, top + 40, cx, 1015), fill=div_col, width=1)
+    hline(d, x0, x1, top + 42, line, 2)
+    reveals.append(_rev(x0 - 4, top - 8, x1 - x0 + 8, 56, 420, 320, 1))
+
+    ally: dict[int, list[dict]] = {}
+    for a in w.get("allday") or []:
+        ally.setdefault(int(a.get("col", 0)), []).append(a)
+
+    for ci in range(min(7, len(cols))):
+        cx = x0 + ci * cw
+        yy = top + 60
+        k = 0
+        for a in ally.get(ci, []):
+            cc = pcol(a.get("color"))
+            d.rounded_rectangle((cx + 8, yy - 4, cx + cw - 8, yy + 26), 5, outline=cc, width=2)
+            t_txt = str(a.get("title", "")).upper().replace(" (COMPANY-WIDE)", " CO.")[:21]
+            stext(d, (cx + 15, yy + 11), t_txt, F(MONO, 14), cc, 0, "lm")
+            reveals.append(_rev(int(cx + 6), int(yy - 6), int(cw - 10), 36, 800 + ci * 110 + k * 100, 200, 1))
+            yy += 36
+            k += 1
+        if ally.get(ci):
+            yy += 6
+
+        evs = sorted([e for e in (w.get("events") or []) if int(e.get("col", -1)) == ci],
+                     key=lambda e: (e.get("start_min", 0), e.get("x0", 0)))
+        for e in evs:
+            if yy > 985:
+                break
+            cc = pcol(e.get("color"))
+            stext(d, (cx + 8, yy), hm(e["start_min"]), F(MONO, 18), dim, 0, "lm")
+            d.rounded_rectangle((cx + 58, yy - 9, cx + 66, yy + 9), 3, fill=cc)
+            tx = cx + 74
+            # Wrap to 18 chars at 14px SpaceMono (~154px) so it NEVER overflows cw=261px
+            lines = wrap(str(e.get("title", "")).upper(), 18)
+            shown_lines = lines[:3]
+            for li, ln in enumerate(shown_lines):
+                stext(d, (tx, yy + li * 18), ln, F(MONO, 14), ink, 0, "lm")
+            half = (e.get("x1", 1.0) - e.get("x0", 0.0)) < 0.99
+            if half:
+                stext(d, (tx, yy + 18 * len(shown_lines) + 1), "TO " + hm(e["end_min"]) + " +", F(MONO, 13), dim, 0, "lm")
+            row_h = 18 * len(shown_lines) + (17 if half else 0) + 15
+            reveals.append(_rev(int(cx + 4), int(yy - 12), int(cw - 6), row_h, 900 + ci * 110 + k * 120, 210, 1))
+            yy += row_h
+            k += 1
+        if not evs and not ally.get(ci):
+            stext(d, (cx + cw / 2, yy + 10), "--------", F(MONO, 20), dim, 2, "mm")
+            reveals.append(_rev(int(cx + 20), int(yy - 4), int(cw - 40), 30, 1100 + ci * 110, 200, 1))
+
+    stext(d, (1865, 1052), f"{w.get('footer_right', '')}   ·   {w.get('footer', '')}".strip(" ·"), F(MONO, 17), dim, 2, "rm")
+    reveals.append(_rev(900, 1034, 980, 38, 3200, 280, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# t1: Trello List (mauve)
+# =========================================================================
+def _render_t1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "mauve"
+    P = PAL[pal]
+    w = widgets[0]
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    sub = str(w.get("subtitle", "")).split("·")[-1].strip()
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  BRAUN FAMILY TASKS",
+        "TSK 01", "TASKS",
+        sub or "TASKS",
+        str(w.get("footer_right", "")) or _local_clock_str(tz_name),
+        reveals=reveals, blinks=blinks, seed=23,
+    )
+
+    x0, x1 = 90, 1830
+    y = 286
+    stext(d, (x0, y), "NO", F(MONO, 20), dim, 2, "lm")
+    stext(d, (x0 + 70, y), "LIST", F(MONO, 20), dim, 2, "lm")
+    stext(d, (x0 + 290, y), "TASK", F(MONO, 20), dim, 2, "lm")
+    stext(d, (1330, y), "ASSIGNED", F(MONO, 20), dim, 2, "lm")
+    stext(d, (x1, y), "DUE", F(MONO, 20), dim, 2, "rm")
+    hline(d, x0, x1, y + 18, line, 2)
+    reveals.append(_rev(x0 - 4, y - 16, x1 - x0 + 10, 40, 350, 260, 1))
+
+    rows = w.get("rows") or []
+    yy = y + 54
+    pitch = 40
+    prev = None
+    f = F(MONO, 25)
+    for i, r in enumerate(rows[:16]):
+        if r.get("list") != prev and prev is not None:
+            yy += 8
+        prev = r.get("list")
+        lc = LISTCOL.get(str(r.get("list", "")), ink)
+        stext(d, (x0, yy), f"{i + 1:02d}", f, dim, 2, "lm")
+        stext(d, (x0 + 70, yy), str(r.get("list", "")), F(ALDRICH, 21), lc, 3, "lm")
+        stext(d, (x0 + 290, yy), str(r.get("task", "")).upper()[:46], f, ink, 1, "lm")
+        cx = 1330
+        who_list = r.get("who") or []
+        for who in who_list:
+            cx += owner_chip(d, cx, yy, str(who.get("label", ""))) + 10
+        if not who_list:
+            stext(d, (1330, yy), "------", F(MONO, 22), dim, 2, "lm")
+        due = str(r.get("due", "--"))
+        stext(d, (x1, yy), due if due != "--" else "----", F(MONO, 23), ink if due != "--" else dim, 2, "rm")
+        reveals.append(_rev(x0 - 4, yy - 19, x1 - x0 + 10, 39, 650 + i * 190, 220, 1))
+        yy += pitch
+
+    hline(d, x0, x1, min(yy - 4, 992), line, 2)
+    reveals.append(_rev(x0, min(yy - 6, 990), x1 - x0 + 2, 6, 650 + len(rows[:16]) * 190, 220, 1))
+
+    ly = 1024
+    stext(d, (x0, ly), "OWNERS", F(MONO, 18), dim, 2, "lm")
+    cx = x0 + 130
+    for name in ("ELMER", "CHARLES", "ARTHUR", "EUGENE", "BUFORD", "LEROY", "CLIFFORD", "HENRY", "ROUTINE", "IMPORTANT"):
+        cx += owner_chip(d, cx, ly, name, h=26, size=15) + 10
+    stext(d, (960, 1062), str(w.get("footer", "")), F(MONO, 15), dim, 1, "mm")
+    reveals.append(_rev(x0 - 4, 1004, x1 - x0 + 10, 74, 3800, 300, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# t2: Trello Board (mauve) — 5 Discovery swim-lane columns
+# =========================================================================
+def _render_t2(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "mauve"
+    P = PAL[pal]
+    w = widgets[0]
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    lanes = w.get("lanes") or []
+    # Preferred Discovery order: TODAY, DOING, THIS WEEK, BLOCKED, DONE THIS WEEK
+    order = {"TODAY": 0, "DOING": 1, "THIS WEEK": 2, "BLOCKED": 3, "DONE THIS WEEK": 4}
+    lanes_sorted = sorted(lanes, key=lambda ln: order.get(str(ln.get("title", "")).upper(), 99))
+
+    total_cards = sum(len(ln.get("cards") or []) for ln in lanes_sorted)
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  BRAUN FAMILY TASKS",
+        "TSK 02", "BOARD",
+        f"{total_cards} CARDS",
+        str(w.get("footer_right", "")) or _local_clock_str(tz_name),
+        reveals=reveals, blinks=blinks, seed=29,
+    )
+
+    x0, x1 = 56, 1864
+    n_lanes = max(1, min(5, len(lanes_sorted)))
+    lw = (x1 - x0) / n_lanes
+    top = 278
+    div_col = mix(hex2rgb(P["edge"]), hex2rgb(line), 0.35)
+
+    for li, ln in enumerate(lanes_sorted[:5]):
+        lx = x0 + li * lw
+        title = str(ln.get("title", "")).upper()
+        cards = ln.get("cards") or []
+        lc = LISTCOL.get(title, ink)
+        if title == "TODAY":
+            pbox = plate_label(d, lx + lw / 2, top + 16, f"{title} ({len(cards)})", F(ALDRICH, 20), P["plate"], P["ptxt"], sp=3, padx=14, pady=4)
+            blinks.append(_blk(pbox, 500, 1000, 5800, 400, 25, 43))
+        else:
+            stext(d, (lx + lw / 2, top + 16), f"{title} ({len(cards)})", F(ALDRICH, 20), lc, 3, "mm")
+        hline(d, lx + 12, lx + lw - 12, top + 40, lc, 2)
+        if li > 0:
+            d.line((lx, top + 40, lx, 1006), fill=div_col, width=1)
+        reveals.append(_rev(int(lx + 4), top - 4, int(lw - 8), 50, 400 + li * 100, 220, 1))
+
+        yy = top + 64
+        for ci, card in enumerate(cards):
+            if yy > 965:
+                stext(d, (lx + 16, 986), f"+{len(cards) - ci} MORE", F(MONO, 16), dim, 2, "lm")
+                break
+            lines = wrap(f"{ci + 1:02d} " + str(card.get("task", "")).upper(), 23)
+            shown = lines[:3]
+            for k, tln in enumerate(shown):
+                stext(d, (lx + 14, yy + k * 21), tln, F(MONO, 16), ink if k > 0 else ink, 0, "lm")
+            cy = yy + len(shown) * 21 + 10
+            who_list = card.get("who") or []
+            due = str(card.get("due", "")).strip()
+            if who_list or due:
+                cx = lx + 14
+                for who in who_list[:3]:
+                    cx += owner_chip(d, cx, cy, str(who.get("label", "")), h=22, size=13) + 6
+                if due:
+                    stext(d, (lx + lw - 14, cy), due, F(MONO, 14), "#ffe2a6", 1, "rm")
+                card_h = len(shown) * 21 + 36
+            else:
+                card_h = len(shown) * 21 + 16
+            hline(d, lx + 14, lx + lw - 14, yy + card_h - 6, div_col, 1)
+            reveals.append(_rev(int(lx + 8), int(yy - 10), int(lw - 14), card_h + 4, 750 + li * 130 + ci * 130, 210, 1))
+            yy += card_h + 4
+
+    ly = 1028
+    stext(d, (x0, ly), "OWNERS", F(MONO, 16), dim, 2, "lm")
+    cx = x0 + 115
+    for name in ("ELMER", "CHARLES", "ARTHUR", "EUGENE", "BUFORD", "LEROY", "CLIFFORD", "HENRY", "ROUTINE", "IMPORTANT"):
+        cx += owner_chip(d, cx, ly, name, h=24, size=14) + 9
+    stext(d, (1864, 1062), str(w.get("footer", "")), F(MONO, 15), dim, 1, "rm")
+    reveals.append(_rev(x0 - 4, 1010, x1 - x0 + 10, 68, 3600, 300, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# c1 / c2: Cameras (teal) — LIVE RTSP VIDEO inside HAL optical frame!
+# =========================================================================
+# Video widget grid rect: 48x27 grid (40x40px cells on 1920x1080, matching mfd_render.c)
+# rect [2, 7, 31, 17] => x=80..1320 (1240px), y=280..960 (680px)
+CAM_VIDEO_RECT = [2, 7, 31, 17]
+
+
+def _render_cam(page_id: str, widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "teal"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    is_c1 = (page_id == "c1")
+    plate_code = "CAM 01" if is_c1 else "CAM 02"
+    title = "DRIVEWAY" if is_c1 else "BACK DECK"
+    hdr = Wd.get("hdr") or {}
+    out = hdr.get("outdoor") or {}
+    pg = hdr.get("page") or {"i": 1, "n": 1}
+
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  OPTICAL SURVEILLANCE",
+        plate_code, title,
+        "OUT " + str(out.get("value", "--")).replace("°", " "),
+        _local_clock_str(tz_name),
+        left2="LIVE RTSP",
+        right2=f"PAGE {int(pg.get('i', 1)):02d}/{int(pg.get('n', 1)):02d}",
+        reveals=reveals, blinks=blinks, seed=31 if is_c1 else 37,
+    )
+
+    # Optical frame around the live video rect (48x27 grid, 40x40px cells)
+    vx0 = CAM_VIDEO_RECT[0] * (W // 48)
+    vy0 = CAM_VIDEO_RECT[1] * (H // 27)
+    vx1 = (CAM_VIDEO_RECT[0] + CAM_VIDEO_RECT[2]) * (W // 48)
+    vy1 = (CAM_VIDEO_RECT[1] + CAM_VIDEO_RECT[3]) * (H // 27)
+    # Dark interior so before first RTSP frame arrives it looks like an optical aperture
+    d.rectangle((vx0, vy0, vx1, vy1), fill="#081620", outline=line, width=2)
+    # Corner discovery reticles around the video frame
+    cl = 22
+    for cx, cy, sx, sy in ((vx0 - 8, vy0 - 8, 1, 1), (vx1 + 8, vy0 - 8, -1, 1),
+                           (vx0 - 8, vy1 + 8, 1, -1), (vx1 + 8, vy1 + 8, -1, -1)):
+        d.line((cx, cy, cx + sx * cl, cy), fill=ink, width=3)
+        d.line((cx, cy, cx, cy + sy * cl), fill=ink, width=3)
+    note = (Wd.get("cam_note") or {}).get("text", "DIRECT PROTECT RTSP · 1280x720")
+    stext(d, (vx0, vy1 + 22), str(note).upper(), F(MONO, 18), dim, 2, "lm")
+    stext(d, (vx1, vy1 + 22), "SIGNAL LIVE", F(ALDRICH, 18), "#7df0a0", 3, "rm")
+    reveals.append(_rev(vx0 - 12, vy0 - 12, vx1 - vx0 + 24, vy1 - vy0 + 56, 350, 450, 0))
+
+    # Right column: Detections log + Security annunciators
+    rx0, rx1 = 1385, 1855
+    roster = Wd.get("cam_roster") or {}
+    stext(d, (rx0, 272), str(roster.get("title", "DETECTIONS · 24H")).upper()[:26], F(MONO, 20), dim, 2, "lm")
+    hline(d, rx0, rx1, 294, line, 2)
+    reveals.append(_rev(rx0 - 4, 256, rx1 - rx0 + 10, 44, 420, 240, 1))
+
+    rows = roster.get("rows") or []
+    yy = 328
+    for i, r in enumerate(rows[:10]):
+        cell = (r.get("cells") or {}).get("ln") or {}
+        txt = str(cell.get("t", "")).upper()[:28]
+        col = "#ffe2a6" if cell.get("c") == "amber" else ("#7df0a0" if cell.get("c") == "green" else ink)
+        stext(d, (rx0, yy), f"{i + 1:02d}", F(MONO, 20), dim, 1, "lm")
+        stext(d, (rx0 + 44, yy), txt, F(MONO, 20), col, 1, "lm")
+        reveals.append(_rev(rx0 - 4, yy - 15, rx1 - rx0 + 10, 32, 700 + i * 160, 200, 1))
+        yy += 38
+    if not rows:
+        stext(d, (rx0, yy), "NO RECENT DETECTIONS", F(MONO, 20), dim, 2, "lm")
+        reveals.append(_rev(rx0 - 4, yy - 15, rx1 - rx0 + 10, 32, 700, 200, 1))
+
+    hline(d, rx0, rx1, 742, line, 2)
+    stext(d, (rx0, 774), "SECURITY STATUS", F(MONO, 20), dim, 2, "lm")
+    reveals.append(_rev(rx0 - 4, 738, rx1 - rx0 + 10, 52, 2200, 220, 1))
+
+    for j, k in enumerate(("cam_alarm", "cam_doors")):
+        ann = Wd.get(k)
+        if not ann:
+            continue
+        ay = 824 + j * 58
+        lab = f"{ann.get('text', '')}  {ann.get('text2', '')}".strip().upper()
+        pbox = plate_label(d, rx0, ay, lab, F(ALDRICH, 22), P["plate"], P["ptxt"], sp=3, padx=14, pady=5, anchor="lm")
+        reveals.append(_rev(rx0 - 4, ay - 26, rx1 - rx0 + 10, 52, 2450 + j * 220, 180, 0))
+        blinks.append(_blk(pbox, 2450 + j * 220, 1200, 5400 + j * 1100, 450, 25, 51 + j))
+
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (1855, 1054), ft, F(MONO, 17), dim, 2, "rm")
+        reveals.append(_rev(900, 1036, 965, 38, 3000, 260, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# n1: Notifications (red)
+# =========================================================================
+def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "red"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    hdr = Wd.get("hdr") or {}
+    out = hdr.get("outdoor") or {}
+    pg = hdr.get("page") or {"i": 1, "n": 1}
+    _header(
+        d, P,
+        "GAIA GARDENS  ·  NOTIFICATIONS",
+        "NTF 01", "ALERTS",
+        "OUT " + str(out.get("value", "--")).replace("°", " "),
+        _local_clock_str(tz_name),
+        right2=f"PAGE {int(pg.get('i', 1)):02d}/{int(pg.get('n', 1)):02d}",
+        reveals=reveals, blinks=blinks, seed=59,
+    )
+
+    w = Wd.get("notif_tbl") or {}
+    x0, x1 = 90, 1830
+    y = 280
+    stext(d, (x0, y), str(w.get("title", "NEEDS ATTENTION")), F(MONO, 21), dim, 2, "lm")
+    hline(d, x0, x1, y + 20, line, 2)
+    cols = [(x0, "NO"), (x0 + 70, "LVL"), (x0 + 200, "ITEM"), (1330, "FOR"), (x1, "DUE / AGE")]
+    for cx, lab in cols:
+        stext(d, (cx, y + 44), lab, F(MONO, 18), dim, 2, "rm" if lab == "DUE / AGE" else "lm")
+    reveals.append(_rev(x0 - 4, y - 16, x1 - x0 + 10, 74, 350, 260, 1))
+
+    rows = w.get("rows") or []
+    yy = y + 80
+    pitch = 37
+    for i, r in enumerate(rows[:18]):
+        c = r.get("cells") or {}
+        lvl = str((c.get("lvl") or {}).get("t", "ADVS")).upper()
+        stext(d, (x0, yy), f"{i + 1:02d}", F(MONO, 23), dim, 2, "lm")
+        fnt = F(ALDRICH, 19)
+        pw = spaced_len(d, lvl, fnt, 3) + 20
+        lbox = (int(x0 + 70), int(yy - 15), int(x0 + 70 + pw), int(yy + 15))
+        if lvl == "ADVS":
+            d.rounded_rectangle(lbox, 5, outline=line, width=2)
+            stext(d, (x0 + 80, yy), lvl, fnt, ink, 3, "lm")
+        else:
+            d.rounded_rectangle(lbox, 5, fill=P["plate"])
+            stext(d, (x0 + 80, yy), lvl, fnt, P["ptxt"], 3, "lm")
+            blinks.append(_blk(lbox, 650 + i * 160, 2200, 3400, 750, 15, 70 + i))
+
+        item_t = str((c.get("item") or {}).get("t", "")).upper()[:46]
+        stext(d, (x0 + 200, yy), item_t, F(MONO, 22), ink, 1, "lm")
+        who = str((c.get("who") or {}).get("t", "")).upper()
+        if who in OWNER:
+            owner_chip(d, 1330, yy, who, h=26, size=15)
+        else:
+            stext(d, (1330, yy), who, F(ALDRICH, 18), dim, 3, "lm")
+        wc = c.get("when") or {}
+        wcol = "#ffd9a0" if wc.get("c") == "amber" else ink
+        stext(d, (x1, yy), str(wc.get("t", "")).upper(), F(MONO, 21), wcol, 1, "rm")
+        reveals.append(_rev(x0 - 4, yy - 17, x1 - x0 + 10, 35, 650 + i * 160, 200, 1))
+        yy += pitch
+
+    hline(d, x0, x1, yy - 4, line, 2)
+    reveals.append(_rev(x0, yy - 6, x1 - x0 + 2, 6, 650 + len(rows[:18]) * 160, 220, 1))
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (x1, 1052), ft, F(MONO, 17), dim, 2, "rm")
+        reveals.append(_rev(900, 1034, 960, 38, 3800, 280, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
+# Public entry point + cache
+# =========================================================================
+HAL_PAGES = {"d1", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1"}
+
+# Cache rendered fg zlib bytes by (client_id, page_id) -> (raw_sig, hal_widgets, zbytes)
+_fg_cache: dict[tuple[str, str], tuple[str, list[dict], bytes]] = {}
+
+
+def _widgets_sig(widgets: list[dict], tz_name: str) -> str:
+    import json as _json
+    def strip(obj):
+        if isinstance(obj, dict):
+            return {k: strip(v) for k, v in obj.items() if k not in ("ts", "age_s")}
+        if isinstance(obj, list):
+            return [strip(v) for v in obj]
+        return obj
+    minute_bucket = int(time.time() // 60)
+    raw = _json.dumps([minute_bucket, tz_name, strip(widgets)], sort_keys=True, separators=(",", ":"))
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def render_hal_page(
+    page_id: str,
+    widgets: list[dict],
+    client_id: str,
+    tz_name: str,
+) -> tuple[list[dict], Image.Image | None]:
+    """Render a HAL party-mode page and return (hal_widgets, fg_img).
+
+    If page_id is not one of the 9 HAL pages, returns (widgets, None) so the
+    normal 767 widgets are used as a safe fallback.
+    """
+    if page_id not in HAL_PAGES:
+        return widgets, None
+
+    sig = _widgets_sig(widgets, tz_name)
+    cached = _fg_cache.get((client_id, page_id))
+    if cached is not None and cached[0] == sig:
+        return cached[1], None
+
+    if page_id == "d1":
+        img, pal, reveals, blinks = _render_d1(widgets, tz_name)
+    elif page_id == "g1":
+        img, pal, reveals, blinks = _render_g1(widgets, tz_name)
+    elif page_id == "g2":
+        img, pal, reveals, blinks = _render_g2(widgets, tz_name)
+    elif page_id == "g3":
+        img, pal, reveals, blinks = _render_g3(widgets, tz_name)
+    elif page_id == "t1":
+        img, pal, reveals, blinks = _render_t1(widgets, tz_name)
+    elif page_id == "t2":
+        img, pal, reveals, blinks = _render_t2(widgets, tz_name)
+    elif page_id in ("c1", "c2"):
+        img, pal, reveals, blinks = _render_cam(page_id, widgets, tz_name)
+    elif page_id == "n1":
+        img, pal, reveals, blinks = _render_n1(widgets, tz_name)
+    else:
+        return widgets, None
+
+    zbytes = img_to_rgb565_zlib(img, level=3)
+    rev_hash = hashlib.md5(zbytes).hexdigest()[:10]
+    # cached below
+
+    hal_w: dict[str, Any] = {
+        "id": "hal",
+        "type": "hal_page",
+        "bg_url": f"/hal/bg/{pal}",
+        "fg_url": f"/hal/fg/{client_id}/{page_id}?h={rev_hash}",
+        "reveals": reveals,
+        "blinks": blinks,
+    }
+    out_widgets: list[dict] = [hal_w]
+    # For camera pages, keep the live RTSP video widget positioned inside the HAL optical frame!
+    if page_id in ("c1", "c2"):
+        for w in widgets:
+            if w.get("type") == "video":
+                vw = dict(w)
+                vw["rect"] = list(CAM_VIDEO_RECT)
+                out_widgets.append(vw)
+                break
+    _fg_cache[(client_id, page_id)] = (sig, out_widgets, zbytes)
+    return out_widgets, img
+
+
+def get_cached_fg_zlib(client_id: str, page_id: str) -> bytes | None:
+    entry = _fg_cache.get((client_id, page_id))
+    return entry[2] if entry else None

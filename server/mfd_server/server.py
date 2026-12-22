@@ -13,6 +13,7 @@ from .calendar_client import CalendarStore
 from .config import ServerConfig
 from .ha_client import HAStore
 from . import notifications as notif_mod
+from . import party_mode as party_mod
 from .pages import build_alerts, build_page, get_profile, render_page_ascii, rotation_page_ids
 from .rowing import ROW_PAGE_ID, rotation_pages_for
 from . import detections as det_mod
@@ -126,11 +127,35 @@ class MFDServer:
                 out.append(pid)
         return out
 
-    async def _send_page_update(self, sess: ClientSession, pid: str) -> None:
+    async def _build_page_for_client(self, pid: str, client_id: str) -> tuple[str, list[dict]]:
         title, widgets = build_page(
-            pid, self.store, sess.client_id, self.config.tz_name,
+            pid, self.store, client_id, self.config.tz_name,
             self.config.cameras, self.cal, self.trello,
         )
+        if party_mod.is_enabled():
+            from . import hal_renderer
+            widgets, _ = await asyncio.to_thread(
+                hal_renderer.render_hal_page, pid, widgets, client_id, self.config.tz_name
+            )
+        return title, widgets
+
+    async def apply_party_mode(self) -> list[str]:
+        """Push fresh pages (HAL or normal 767) to every connected client."""
+        pushed: list[str] = []
+        for sess in list(self.clients.values()):
+            if sess.ws.closed:
+                continue
+            sess.page_cache.clear()
+            for pid in self._session_pages(sess):
+                try:
+                    await self._send_page_update(sess, pid)
+                except Exception as exc:
+                    log.warning("apply_party_mode %s/%s failed: %s", sess.client_id, pid, exc)
+            pushed.append(sess.client_id)
+        return pushed
+
+    async def _send_page_update(self, sess: ClientSession, pid: str) -> None:
+        title, widgets = await self._build_page_for_client(pid, sess.client_id)
         old = sess.page_cache.get(pid)
         background = pid != sess.current_page
         if old is None:
@@ -321,10 +346,7 @@ class MFDServer:
         if not sess or sess.ws.closed:
             return web.json_response({"error": "client not connected"}, status=404)
         try:
-            title, widgets = build_page(
-                pid, self.store, cid, self.config.tz_name,
-                self.config.cameras, self.cal, self.trello,
-            )
+            title, widgets = await self._build_page_for_client(pid, cid)
         except KeyError:
             return web.json_response({"error": "unknown page"}, status=404)
         sess.current_page = pid
@@ -431,10 +453,7 @@ class MFDServer:
                 min_font_px=prof.min_font_px,
                 max_streams=prof.max_streams,
             ))
-            title, widgets = build_page(
-                home_page, self.store, client_id, self.config.tz_name,
-                self.config.cameras, self.cal, self.trello,
-            )
+            title, widgets = await self._build_page_for_client(home_page, client_id)
             sess.page_revs[home_page] = 1
             sess.page_cache[home_page] = widgets
             await ws.send_json(msg_page(home_page, 1, title, widgets))
@@ -443,10 +462,7 @@ class MFDServer:
                 if pid == home_page:
                     continue
                 try:
-                    t2, w2 = build_page(
-                        pid, self.store, client_id, self.config.tz_name,
-                        self.config.cameras, self.cal, self.trello,
-                    )
+                    t2, w2 = await self._build_page_for_client(pid, client_id)
                 except KeyError:
                     continue
                 sess.page_revs[pid] = 1
@@ -470,10 +486,7 @@ class MFDServer:
                     elif mt == "resync":
                         pid = str(data.get("page_id", home_page))
                         try:
-                            title, widgets = build_page(
-                                pid, self.store, client_id, self.config.tz_name,
-                                self.config.cameras, self.cal, self.trello,
-                            )
+                            title, widgets = await self._build_page_for_client(pid, client_id)
                             rev = sess.page_revs.get(pid, 0) + 1
                             sess.page_revs[pid] = rev
                             sess.page_cache[pid] = widgets
@@ -491,6 +504,44 @@ class MFDServer:
 
         return ws
 
+    def _hal_authorized(self, request: web.Request) -> bool:
+        tok = request.headers.get("X-MFD-Token", "")
+        if tok and any(hmac.compare_digest(tok, v) for v in self.config.client_tokens.values()):
+            return True
+        from .configurator import _ip_allowed
+        return _ip_allowed(request)
+
+    async def handle_hal_bg(self, request: web.Request) -> web.Response:
+        if not self._hal_authorized(request):
+            return web.Response(status=403, text="forbidden")
+        pal = request.match_info["palette"]
+        from . import hal_renderer
+        data = await asyncio.to_thread(hal_renderer.get_background_zlib, pal)
+        return web.Response(body=data, content_type="application/octet-stream",
+                            headers={"Cache-Control": "public, max-age=3600"})
+
+    async def handle_hal_fg(self, request: web.Request) -> web.Response:
+        if not self._hal_authorized(request):
+            return web.Response(status=403, text="forbidden")
+        cid = request.match_info["client_id"]
+        pid = request.match_info["page_id"]
+        from . import hal_renderer
+        data = hal_renderer.get_cached_fg_zlib(cid, pid)
+        if data is None:
+            try:
+                title, widgets = build_page(
+                    pid, self.store, cid, self.config.tz_name,
+                    self.config.cameras, self.cal, self.trello,
+                )
+                await asyncio.to_thread(hal_renderer.render_hal_page, pid, widgets, cid, self.config.tz_name)
+                data = hal_renderer.get_cached_fg_zlib(cid, pid)
+            except KeyError:
+                return web.Response(status=404, text="unknown page")
+        if data is None:
+            return web.Response(status=404, text="not a hal page")
+        return web.Response(body=data, content_type="application/octet-stream",
+                            headers={"Cache-Control": "no-store"})
+
     def build_app(self) -> web.Application:
         app = web.Application()
         app.on_startup.append(self.on_startup)
@@ -503,6 +554,8 @@ class MFDServer:
         app.router.add_get("/pages/{client_id}/{page_id}", self.handle_page_json)
         app.router.add_get("/render/{page_id}.txt", self.handle_render_txt)
         app.router.add_get("/ws", self.handle_ws)
+        app.router.add_get("/hal/bg/{palette}", self.handle_hal_bg)
+        app.router.add_get("/hal/fg/{client_id}/{page_id}", self.handle_hal_fg)
         from .configurator import setup_configurator
         setup_configurator(app, self)
         from .viewer import setup_viewer

@@ -2,6 +2,7 @@
 #include "mfd_font.h"
 #include "mfd_json.h"
 #include "mfd_render.h"
+#include "mfd_hal.h"
 #include "mfd_video.h"
 #include "mfd_ws.h"
 
@@ -179,6 +180,8 @@ int main(int argc, char **argv) {
 
     mfd_video_t video;
     mfd_video_init(&video);
+    mfd_hal_t hal;
+    mfd_hal_init(&hal, ws_url, token);
 
     mfd_render_ctx_t ctx = { .time_offset_s = 0, .utc_offset_s = -21600, .link_down = true, .flash_on = true };
     mfd_json_val_t *alerts = NULL;
@@ -205,7 +208,7 @@ int main(int argc, char **argv) {
             char hello[1024];
             snprintf(hello, sizeof(hello),
                      "{\"v\":1,\"t\":\"hello\",\"client_id\":\"%s\",\"token\":\"%s\",\"proto\":1,"
-                     "\"build\":\"mfd-client-c-0.3\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
+                     "\"build\":\"mfd-client-c-0.4\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
                      "\"caps\":{\"video\":[\"h264\"],\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
                      client_id, token, fb.width, fb.height);
             if (mfd_ws_send_text(&ws, hello, strlen(hello)) == 0) {
@@ -244,7 +247,7 @@ int main(int argc, char **argv) {
                 pfds[nfds].revents = 0;
                 nfds++;
             }
-            int timeout_ms = video.pipe_fd >= 0 ? 50 : 250;
+            int timeout_ms = (video.pipe_fd >= 0 || hal.active) ? 50 : 250;
             int pr = nfds ? poll(pfds, nfds, timeout_ms) : (poll(NULL, 0, timeout_ms), 0);
 
             if (connected && pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
@@ -400,12 +403,18 @@ int main(int argc, char **argv) {
                 video.has_frame = false;
             }
 
+            bool is_hal = cur_page && mfd_hal_sync(&hal, cur_page, shown_id, now_ms);
             bool vid_frame = mfd_video_poll(&video, &fb);
             if (now_ms - last_flash_ms >= 1000) { ctx.flash_on = !ctx.flash_on; last_flash_ms = now_ms; }
-            bool ui_redraw = cur_page && (dirty || (now_ms - last_draw_ms) >= 5000);
+            bool hal_tick = is_hal && (dirty || (now_ms - hal.last_frame_ms) >= 55);
+            bool ui_redraw = cur_page && (is_hal ? hal_tick : (dirty || (now_ms - last_draw_ms) >= 5000));
 
             if (ui_redraw) {
-                mfd_render_page(&fb, cur_page, alerts, &ctx);
+                if (is_hal) {
+                    mfd_hal_draw(&hal, &fb, now_ms);
+                } else {
+                    mfd_render_page(&fb, cur_page, alerts, &ctx);
+                }
                 if (video.has_frame) {
                     mfd_video_reblit(&video, &fb);
                 }
@@ -442,6 +451,7 @@ int main(int argc, char **argv) {
     }
 
     mfd_video_stop(&video);
+    mfd_hal_free(&hal);
     for (int i = 0; i < MAX_PAGES; i++) mfd_json_free(cache[i].msg);
     mfd_json_free(alerts);
     mfd_fb_close(&fb);

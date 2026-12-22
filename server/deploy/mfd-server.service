@@ -5,13 +5,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=buford
+User=mfd
 WorkingDirectory=/opt/mfd-server
 EnvironmentFile=/etc/mfd-server/env
 ExecStart=/opt/mfd-server/.venv/bin/python -m mfd_server
 Restart=always
 RestartSec=3
-MemoryMax=256M
+MemoryMax=512M
 NoNewPrivileges=true
 
 [Install]

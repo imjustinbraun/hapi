@@ -44,6 +44,10 @@
   td.btn button { margin-left:4px; }
   tr.sep td { color:var(--dim); font-size:12px; padding-top:10px; border-top:1px solid var(--line); }
   .cycle { color:var(--dim); font-size:12px; }
+  .party { border-color:#2a5a7a; background:#091522; }
+  .party h2 { color:#6fe0ff; letter-spacing:2px; }
+  .party button.hal-btn { color:#fff; background:#1c4566; border-color:#4aa3d0; font-weight:bold; padding:8px 18px; letter-spacing:1px; }
+  .party button.hal-btn.on { background:#9a2342; border-color:#ff7090; }
 </style>
 </head>
 <body>
@@ -51,6 +55,15 @@
   <h1>MFD DISPLAY ROTATIONS</h1>
   <span class="sub">Choose which views each TV shows, their order, and how long each stays up (5 to 600 seconds). Saved changes reach the TV within a few seconds.</span>
 </header>
+<section class="party" style="margin:16px 20px 0">
+  <h2>HAL 9000 PARTY / VISITOR MODE</h2>
+  <div class="meta">Switches all home displays from the everyday Boeing 767 EFIS look to the 2001: A Space Odyssey / USS Discovery computer theme (animated readouts, flickering plates, house schematic, and live camera feeds inside HAL frames). Existing screen rotations stay unchanged. Default is OFF.</div>
+  <div class="actions">
+    <button class="hal-btn" id="party-toggle" onclick="toggleParty()">HAL 9000 PARTY MODE: OFF</button>
+    <span id="party-state" class="meta"></span>
+  </div>
+  <div class="msg" id="party-msg"></div>
+</section>
 <section class="mw" id="mw">
   <h2>MASTER WARNING (NOTIFICATIONS VIEW n1)</h2>
   <div class="meta">Level 3 warnings flash red on the Notifications view. The chime button stops the warning chime only; the rows keep flashing. Each row has two actions. <b>Silence</b> hides that row from the Notifications view for 2 days, then it comes back if the condition is still active. <b>Dismiss</b> hides it for as long as the same condition continues; it comes back only if the condition clears and happens again. Dismissing a level 3 warning needs a second confirmation.</div>
@@ -322,6 +335,45 @@ setInterval(refreshMW, 10000);
 
 refresh();
 setInterval(() => { if (!Object.values(state.edits).some(e => e && e.dirty)) refresh(); }, 15000);
+
+let partyEnabled = false;
+async function partyApi(method, body) {
+  const opts = { method, headers: { "X-MFD-Configurator": "1" }, cache: "no-store" };
+  if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
+  const r = await fetch("api/party", opts);
+  let j = {};
+  try { j = await r.json(); } catch (e) {}
+  if (!r.ok) throw new Error(j.error || ("HTTP " + r.status));
+  return j;
+}
+function renderParty(st) {
+  partyEnabled = !!st.enabled;
+  const btn = document.getElementById("party-toggle");
+  const sp = document.getElementById("party-state");
+  if (btn) {
+    btn.textContent = partyEnabled ? "HAL 9000 PARTY MODE: ON (CLICK TO TURN OFF)" : "HAL 9000 PARTY MODE: OFF (CLICK TO TURN ON)";
+    btn.classList.toggle("on", partyEnabled);
+  }
+  if (sp) sp.textContent = partyEnabled ? "Active: USS Discovery / HAL 9000 theme on all screens" : "Inactive: Everyday Boeing 767 EFIS theme";
+}
+async function loadParty() {
+  try { renderParty(await partyApi("GET")); } catch (e) {}
+}
+async function toggleParty() {
+  const msg = document.getElementById("party-msg");
+  const btn = document.getElementById("party-toggle");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await partyApi("POST", { enabled: !partyEnabled });
+    renderParty(res);
+    if (msg) { msg.className = "msg ok"; msg.textContent = (res.enabled ? "HAL Party Mode ON" : "Normal 767 EFIS mode restored") + " · pushed to " + ((res.applied_to || []).join(", ") || "no connected screens"); }
+  } catch (e) {
+    if (msg) { msg.className = "msg err"; msg.textContent = "Error: " + e.message; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+loadParty();
 </script>
 </body>
 </html>
