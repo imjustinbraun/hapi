@@ -15,6 +15,7 @@ GET /hal/screensaver/page/{client_id}/{page_id}.json   palette, hash, reveals, b
 GET /hal/screensaver/fg/{client_id}/{page_id}.png  full 1920x1080 foreground (24-bit)
 GET /hal/screensaver/bg/{palette}.png             1920x1080 background (24-bit)
 GET /hal/screensaver/cam/{page_id}.mp4            live fragmented MP4 (c1 | c2)
+GET /hal/screensaver/cam/{page_id}.jpg            latest JPEG frame (c1 | c2), for the native Mac screensaver
 GET /hal/screensaver/install.sh                   macOS installer (server URL filled in)
 GET /hal/screensaver/bundle.tar.gz                Swift source + installer
 
@@ -29,6 +30,7 @@ import io
 import logging
 import os
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -121,6 +123,102 @@ def _request_origin(request: web.Request) -> str:
     return f"{scheme}://{request.host}"
 
 
+def _camera_stream_for(server, pid: str) -> str | None:
+    if pid not in ("c1", "c2"):
+        return None
+    cams = list(server.config.cameras)
+    if pid == "c2":
+        return next((c.cam_id for c in cams if c.cam_id.lower() == "back_deck"), None)
+    return cams[0].cam_id if cams else None
+
+
+class SnapshotHub:
+    """Latest JPEG frame per camera for the Mac screensaver.
+
+    While a camera is being polled, one background thread per camera keeps the
+    go2rtc fragmented-MP4 stream open and decodes frames with PyAV (go2rtc's own
+    frame.jpeg needs ffmpeg, which is not installed). Decoding runs flat out so the
+    stream never backs up; a JPEG is encoded at most every ENCODE_INTERVAL seconds.
+    The reader stops IDLE_STOP seconds after the last request, so idle cameras cost
+    nothing. Any number of screens polling share the same reader and frame.
+    """
+
+    IDLE_STOP = 6.0
+    ENCODE_INTERVAL = 0.2
+    MAX_AGE = 5.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._frames: dict[str, tuple[bytes, float]] = {}
+        self._last_req: dict[str, float] = {}
+        self._threads: dict[str, threading.Thread] = {}
+
+    def _reader(self, stream: str) -> None:
+        try:
+            import av  # lazy so the server still starts without PyAV
+        except ImportError:
+            log.warning("screensaver snapshot: PyAV not installed")
+            with self._lock:
+                self._threads.pop(stream, None)
+            return
+        url = f"{GO2RTC_URL}/api/stream.mp4?src={stream}"
+        try:
+            while time.monotonic() - self._last_req.get(stream, 0) < self.IDLE_STOP:
+                try:
+                    container = av.open(url, timeout=(8, 15))
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("screensaver snapshot: cannot open %s stream (%s)", stream, type(exc).__name__)
+                    time.sleep(1.0)
+                    continue
+                try:
+                    last_enc = 0.0
+                    for frame in container.decode(video=0):
+                        if time.monotonic() - self._last_req.get(stream, 0) >= self.IDLE_STOP:
+                            break
+                        now = time.monotonic()
+                        if now - last_enc < self.ENCODE_INTERVAL:
+                            continue
+                        img = frame.to_image()
+                        buf = io.BytesIO()
+                        img.save(buf, "JPEG", quality=82)
+                        with self._lock:
+                            self._frames[stream] = (buf.getvalue(), now)
+                        last_enc = now
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("screensaver snapshot: %s decode stopped (%s)", stream, type(exc).__name__)
+                finally:
+                    try:
+                        container.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        finally:
+            with self._lock:
+                self._threads.pop(stream, None)
+
+    async def get(self, stream: str) -> bytes | None:
+        now = time.monotonic()
+        self._last_req[stream] = now
+        with self._lock:
+            t = self._threads.get(stream)
+            if t is None or not t.is_alive():
+                t = threading.Thread(target=self._reader, args=(stream,), daemon=True,
+                                     name=f"snap-{stream}")
+                self._threads[stream] = t
+                t.start()
+        deadline = now + 4.0
+        while True:
+            with self._lock:
+                item = self._frames.get(stream)
+            if item is not None and time.monotonic() - item[1] < self.MAX_AGE:
+                return item[0]
+            if time.monotonic() > deadline:
+                return None
+            await asyncio.sleep(0.05)
+
+
+snapshots = SnapshotHub()
+
+
 def setup_screensaver(app: web.Application, server) -> None:
     from .configurator import _ip_allowed, _host_allowed
 
@@ -183,6 +281,7 @@ def setup_screensaver(app: web.Application, server) -> None:
         if "video" in out and out["video"].get("stream"):
             out["video"] = dict(out["video"])
             out["video"]["url"] = f"/hal/screensaver/cam/{pid}.mp4"
+            out["video"]["snapshot_url"] = f"/hal/screensaver/cam/{pid}.jpg"
             out["video"].pop("stream", None)
         return _json(out)
 
@@ -245,6 +344,18 @@ def setup_screensaver(app: web.Application, server) -> None:
             log.warning("screensaver camera relay failed for %s: %s", pid, type(exc).__name__)
             return web.Response(status=502, text="stream relay unreachable\n", headers=CORS)
 
+    async def cam_jpg(request: web.Request) -> web.Response:
+        pid = request.match_info["page_id"]
+        stream = _camera_stream_for(server, pid)
+        if stream is None:
+            return web.Response(status=404, text="unknown camera page\n", headers=CORS)
+        jpeg = await snapshots.get(stream)
+        if jpeg is None:
+            return web.Response(status=503, text="camera frame unavailable\n",
+                                headers={"Cache-Control": "no-store", **CORS})
+        return web.Response(body=jpeg, content_type="image/jpeg",
+                            headers={"Cache-Control": "no-store", **CORS})
+
     async def install_sh(request: web.Request) -> web.Response:
         p = MACOS_DIR / "install.sh"
         if not p.is_file():
@@ -272,5 +383,6 @@ def setup_screensaver(app: web.Application, server) -> None:
     app.router.add_get("/hal/screensaver/fg/{client_id}/{page_id}.png", fg_png)
     app.router.add_get("/hal/screensaver/bg/{palette}.png", bg_png)
     app.router.add_get("/hal/screensaver/cam/{page_id}.mp4", cam_mp4)
+    app.router.add_get("/hal/screensaver/cam/{page_id}.jpg", cam_jpg)
     app.router.add_get("/hal/screensaver/install.sh", install_sh)
     app.router.add_get("/hal/screensaver/bundle.tar.gz", bundle)

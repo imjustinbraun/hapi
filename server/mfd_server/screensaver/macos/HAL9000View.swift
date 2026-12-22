@@ -110,6 +110,15 @@ private struct BlinkSpec: Decodable {
     var seed: Double?
 }
 
+private struct VideoSpec: Decodable {
+    var x: Double?
+    var y: Double?
+    var w: Double?
+    var h: Double?
+    var url: String?
+    var snapshot_url: String?
+}
+
 private struct PageMeta: Decodable {
     var page_id: String?
     var palette: String?
@@ -120,6 +129,7 @@ private struct PageMeta: Decodable {
     var blinks: [BlinkSpec]?
     var fg_url: String?
     var bg_url: String?
+    var video: VideoSpec?
 }
 
 private struct RotationEntry: Decodable {
@@ -222,6 +232,15 @@ private final class Bay {
     var firstAt: Double? = nil
     var lastDataRefresh: Double = 0
     var lastFailAt: Double = -1000
+    // Live camera (camera pages only)
+    var camKey = ""               // client/page currently polled
+    var camImage: CGImage? = nil
+    var camImageAt: Double = 0
+    var camInFlight = false
+    var camLastStart: Double = -1000
+    var camFailures = 0
+    var camTask: URLSessionDataTask? = nil
+    var camToken = 0
 
     init(name: String, phase: Double) {
         self.name = name
@@ -852,6 +871,7 @@ final class HAL9000View: ScreenSaverView {
 
     override func stopAnimation() {
         running = false
+        stopAllCameras()
         generation += 1
         unregisterSelf()
         CrossProcessSlots.release(token: myToken())
@@ -859,6 +879,7 @@ final class HAL9000View: ScreenSaverView {
     }
 
     deinit {
+        for b in bays { b.camTask?.cancel() }
         HAL9000View.liveViews.removeAll { $0 === self }
     }
 
@@ -866,6 +887,7 @@ final class HAL9000View: ScreenSaverView {
         if newWindow == nil {
             running = false
             generation += 1
+            stopAllCameras()
             // A closed window must not keep an unresolved-slot claim.
             unregisterSelf()
             unresolvedExternal = false
@@ -901,7 +923,7 @@ final class HAL9000View: ScreenSaverView {
         configLoading = true
         layoutBays()
         let gen = generation
-        var q = "?v=1.1.3&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
+        var q = "?v=1.2&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
             + "&w=" + String(Int(bounds.width)) + "&h=" + String(Int(bounds.height))
         if !debugInfo.isEmpty { q += "&" + debugInfo }
         let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: ";@,"))
@@ -1051,6 +1073,80 @@ final class HAL9000View: ScreenSaverView {
         }
     }
 
+    // MARK: live camera frames
+
+    private static let camSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.timeoutIntervalForRequest = 6
+        c.timeoutIntervalForResource = 8
+        c.urlCache = nil
+        return URLSession(configuration: c)
+    }()
+
+    private func cameraSnapshotPath(_ page: LoadedPage) -> String? {
+        guard let v = page.meta.video else { return nil }
+        if let s = v.snapshot_url, !s.isEmpty { return s }
+        let pid = page.pageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? page.pageId
+        return "/hal/screensaver/cam/" + pid + ".jpg"
+    }
+
+    private func stopCamera(_ b: Bay) {
+        b.camToken += 1
+        b.camTask?.cancel()
+        b.camTask = nil
+        b.camInFlight = false
+        b.camKey = ""
+        b.camImage = nil
+        b.camFailures = 0
+    }
+
+    private func stopAllCameras() {
+        for b in bays { stopCamera(b) }
+    }
+
+    /// Polls the server's latest JPEG frame about 3 times a second while a camera
+    /// page is showing in this bay. At most one request is in flight per bay.
+    private func updateCamera(_ b: Bay, now: Double) {
+        guard let page = b.page, let path = cameraSnapshotPath(page) else {
+            if !b.camKey.isEmpty || b.camImage != nil { stopCamera(b) }
+            return
+        }
+        let key = page.clientId + "/" + page.pageId
+        if key != b.camKey {
+            stopCamera(b)
+            b.camKey = key
+        }
+        if b.camInFlight { return }
+        let interval = b.camFailures > 3 ? 1.5 : 0.33
+        if now - b.camLastStart < interval { return }
+        guard let url = URL(string: currentServer() + path) else { return }
+        b.camInFlight = true
+        b.camLastStart = now
+        let token = b.camToken
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let task = HAL9000View.camSession.dataTask(with: req) { [weak self, weak b] data, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            let img: CGImage? = (ok && data != nil) ? decodePNG(data!) : nil
+            DispatchQueue.main.async {
+                guard let self = self, let b = b, b.camToken == token else { return }
+                b.camInFlight = false
+                b.camTask = nil
+                if let i = img {
+                    b.camImage = i
+                    b.camImageAt = nowSeconds()
+                    b.camFailures = 0
+                } else {
+                    b.camFailures += 1
+                }
+                self.needsDisplay = true
+            }
+        }
+        b.camTask = task
+        task.resume()
+    }
+
     private func refreshData(_ b: Bay, now: Double) {
         guard let cur = b.page, now - b.lastDataRefresh >= kDataRefresh else { return }
         b.lastDataRefresh = now
@@ -1063,6 +1159,7 @@ final class HAL9000View: ScreenSaverView {
     }
 
     private func step(_ b: Bay, now: Double) {
+        updateCamera(b, now: now)
         if !b.started && !b.loading && !b.rotation.isEmpty {
             if b.firstAt == nil { b.firstAt = now + b.phase }
             if let f = b.firstAt, now >= f, now - b.lastFailAt > 3 { advance(b, now: now) }
@@ -1200,6 +1297,10 @@ final class HAL9000View: ScreenSaverView {
             drawPart(ctx, page.fg, fit: fit, 0, 0, lw, CGFloat(shown) * bandH, logicalW: lw, logicalH: lh)
         }
 
+        if let v = page.meta.video, el >= 350 {
+            drawCamera(ctx, b, v, fit: fit, logicalW: lw, logicalH: lh, now: now)
+        }
+
         for bl in page.meta.blinks ?? [] {
             let t0 = bl.t0 ?? 0
             if el < t0 { continue }
@@ -1224,6 +1325,47 @@ final class HAL9000View: ScreenSaverView {
         }
         ctx.restoreGState()
         return true
+    }
+
+    /// Draws the latest camera frame aspect-filled inside the HAL optical frame
+    /// (video rect inset by 2 logical pixels), or a HAL-styled status if none yet.
+    private func drawCamera(_ ctx: CGContext, _ b: Bay, _ v: VideoSpec, fit: NSRect,
+                            logicalW: CGFloat, logicalH: CGFloat, now: Double) {
+        let vx = CGFloat(v.x ?? 80) + 2
+        let vy = CGFloat(v.y ?? 280) + 2
+        let vw = CGFloat(v.w ?? 1240) - 4
+        let vh = CGFloat(v.h ?? 680) - 4
+        if vw <= 0 || vh <= 0 { return }
+        let box = destRect(fit, vx, vy, vw, vh, logicalW: logicalW, logicalH: logicalH)
+        ctx.saveGState()
+        ctx.clip(to: box)
+        let stale = b.camImage != nil && now - b.camImageAt > 6
+        if let img = b.camImage, !stale {
+            let iw = CGFloat(img.width), ih = CGFloat(img.height)
+            let scale = max(box.width / iw, box.height / ih)
+            let dw = iw * scale, dh = ih * scale
+            let r = NSRect(x: box.midX - dw / 2, y: box.midY - dh / 2, width: dw, height: dh)
+            ctx.interpolationQuality = .high
+            ctx.draw(img, in: r)
+        } else {
+            ctx.setFillColor(NSColor(calibratedRed: 0.03, green: 0.09, blue: 0.13, alpha: 1).cgColor)
+            ctx.fill(box)
+            let unavailable = b.camFailures >= 3 || stale
+            let text = unavailable ? "SIGNAL UNAVAILABLE" : "ACQUIRING FEED..."
+            let size = max(10, box.height * 0.045)
+            let color = unavailable
+                ? NSColor(calibratedRed: 0.75, green: 0.50, blue: 0.15, alpha: 1)
+                : NSColor(calibratedRed: 0.35, green: 0.75, blue: 0.85, alpha: 1)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedSystemFont(ofSize: size, weight: .medium),
+                .foregroundColor: color,
+                .kern: size * 0.2,
+            ]
+            let str = NSAttributedString(string: text, attributes: attrs)
+            let sz = str.size()
+            str.draw(at: NSPoint(x: box.midX - sz.width / 2, y: box.midY - sz.height / 2))
+        }
+        ctx.restoreGState()
     }
 
     private func flickerLit(seed: UInt32, el: Double) -> Bool {
