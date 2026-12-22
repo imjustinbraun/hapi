@@ -167,10 +167,17 @@ def _notif_state(server) -> dict:
     items = notif.collect(server.store, server.cal, server.trello, tz_name)
     shown, hid = notif.evaluate_hidden(items)
 
+    def _who_parts(who):
+        # FOR assignment colours (Dec 22, 2026): same palette as the displays.
+        from .pages import n1_for_parts
+        return [{"name": n, "hex": ("#{:02x}{:02x}{:02x}".format(*c) if c else None)}
+                for n, c in n1_for_parts(who)]
+
     def row(it, rec=None):
         d = {"key": it.okey, "level": it.level, "item": it.text, "who": it.who, "when": it.when,
              "hidden": rec is not None, "overridden": rec is not None}
         d.update(notif.category_info(getattr(it, "category", "") or notif.classify(it)))
+        d["who_parts"] = _who_parts(it.who)
         if rec is not None:
             mode = rec.get("mode") or "dismiss"
             d["mode"] = mode
@@ -193,6 +200,7 @@ def _notif_state(server) -> dict:
              "who": rec.get("who") or "", "when": "", "hidden": True, "overridden": True,
              "inactive": True, "mode": mode, "cleared": bool(rec.get("cleared")),
              "hidden_at": _fmt_local(rec.get("ts"), tz_name)}
+        d["who_parts"] = _who_parts(d["who"])
         d.update(notif.category_info(notif.classify_fields(
             str(rec.get("text") or ""), str(rec.get("who") or ""), str(rec.get("source") or ""),
             str(rec.get("id") or k.split("|", 1)[0]))))

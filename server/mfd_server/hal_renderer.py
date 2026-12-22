@@ -93,6 +93,9 @@ OWNER: dict[str, tuple[str, str]] = {
     "IMPORTANT": ("#a3122a", "#ffffff"),
     "JUSTIN":    ("#8fb8ff", "#0d1f45"),
     "ALE":       ("#ff8cc8", "#3a0f28"),
+    "RIPPLE":    ("#ffe066", "#2a2405"),
+    "CHARTERCAPTAIN": ("#6fe08a", "#0d2a14"),
+    "JB":        ("#8fb8ff", "#0d1f45"),
 }
 
 LISTCOL: dict[str, str] = {
@@ -1094,8 +1097,14 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
         item_t = str((c.get("item") or {}).get("t", "")).upper()[:40]
         stext(d, (x0 + 350, yy), item_t, F(MONO, 22), ink, 1, "lm")
         who = str((c.get("who") or {}).get("t", "")).upper()
+        who_parts = [x.strip() for x in who.replace(",", "/").split("/") if x.strip()]
         if who in OWNER:
             owner_chip(d, 1330, yy, who, h=26, size=15)
+        elif len(who_parts) > 1 and all(x in OWNER for x in who_parts):
+            # Several named assignees ("ALE/JUSTIN"): one chip each, in its own colour.
+            cx = 1330
+            for x in who_parts:
+                cx += owner_chip(d, cx, yy, x, h=26, size=15) + 6
         else:
             stext(d, (1330, yy), who, F(ALDRICH, 18), dim, 3, "lm")
         wc = c.get("when") or {}

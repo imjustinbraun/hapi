@@ -1833,6 +1833,38 @@ _CAT_FALLBACK = {
 }
 
 
+# N1 FOR assignment colours (Dec 22, 2026, Justin): each named person or bot in the
+# FOR column uses the same colour as their Trello ASSIGNED chip / calendar colour
+# (WHO_COLORS above; Elmer white). HOME / FAMILY (shared) stay muted gray text.
+N1_FOR_ALIASES: dict[str, str] = {"JB": "JUSTIN", "PERSONAL": "JUSTIN", "ALEJANDRA": "ALE",
+                                  "CHTR CAPT": "CHARTERCAPTAIN", "CHARTER CAPTAIN": "CHARTERCAPTAIN"}
+N1_FOR_NEUTRAL: frozenset[str] = frozenset({"HOME", "FAMILY", "SHARED", "ALL", "HOUSE", ""})
+
+
+def n1_for_parts(who: str) -> list[tuple[str, tuple[int, int, int] | None]]:
+    """Split a FOR value ("ALE", "ALE/JUSTIN", ...) into (name, rgb or None) parts."""
+    import re as _re
+    out: list[tuple[str, tuple[int, int, int] | None]] = []
+    for part in _re.split(r"[/,&+]", str(who or "")):
+        name = part.strip().upper()
+        if not name:
+            continue
+        key = N1_FOR_ALIASES.get(name, name)
+        col = None if key in N1_FOR_NEUTRAL else WHO_COLORS.get(key)
+        if key in ("ROUTINE", "IMPORTANT"):
+            col = None
+        out.append((name, tuple(col) if col else None))
+    return out
+
+
+def n1_for_color(who: str) -> tuple[int, int, int] | None:
+    """Colour for a single-chip FOR value: the first named person/bot colour, else None."""
+    for _name, col in n1_for_parts(who):
+        if col:
+            return col
+    return None
+
+
 def build_page_n1(
     store: HAStore,
     client_id: str,
@@ -1889,11 +1921,21 @@ def build_page_n1(
         cat = notif.category_info(getattr(it, "category", "") or notif.classify(it))
         cat_cell = {"t": "" if blank else cat["category"], "c": "black" if blank else _CAT_FALLBACK[cat["category"]],
                     "chip": True, "rgb": cat["category_color"], "label": cat["category_label"]}
+        # FOR assignment (Dec 22, 2026): named people/bots get an outlined chip in
+        # their own colour, drawn by client >= 0.4.2 and the browser viewer with the
+        # same "chip"/"rgb" cell fields as the CAT chips. HOME / FAMILY stay gray text.
+        who_col = n1_for_color(it.who)
+        if who_col:
+            who_cell = {"t": "" if blank else str(it.who or "").strip().upper(),
+                        "c": "black" if blank else "gray",
+                        "chip": True, "rgb": list(who_col)}
+        else:
+            who_cell = {"t": _fit(it.who, 10), "c": c_who}
         rows.append({"cells": {
             "lvl": {"t": level_name[it.level], "c": c_lvl},
             "cat": cat_cell,
             "item": {"t": _fit(it.text, 36), "c": c_item},
-            "who": {"t": _fit(it.who, 10), "c": c_who},
+            "who": who_cell,
             "when": {"t": _fit(it.when, 17), "c": c_when},
         }})
     if not shown:
