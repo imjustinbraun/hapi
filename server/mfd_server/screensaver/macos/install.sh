@@ -113,7 +113,7 @@ set_plist() {
 }
 set_plist HAL9000DefaultSetup "$SETUP"
 set_plist HAL9000DefaultServer "$SERVER"
-"$PB" -c "Set :CFBundleShortVersionString 1.1" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+"$PB" -c "Set :CFBundleShortVersionString 1.1.1" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
 xattr -cr "$APP" >/dev/null 2>&1 || true
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true

@@ -385,28 +385,115 @@ final class HAL9000View: ScreenSaverView {
 
     // MARK: display detection
 
-    private func isUltrawide() -> Bool {
+    private struct DisplayInfo {
+        let id: CGDirectDisplayID
+        let frame: NSRect          // AppKit global coordinates (points)
+        let pixels: CGSize
+        let builtin: Bool
+        var aspect: CGFloat {
+            if pixels.height > 0 { return pixels.width / pixels.height }
+            return frame.height > 0 ? frame.width / frame.height : 0
+        }
+        var isUltrawide: Bool { return aspect >= 2.4 }
+    }
+
+    private var screenObserver: NSObjectProtocol? = nil
+    private var debugInfo = ""
+
+    private func isUltrawideView() -> Bool {
         let s = bounds.size
-        return s.height > 0 && s.width / s.height >= 2.6
+        return s.height > 0 && s.width / s.height >= 2.4
+    }
+
+    /// Active displays from CoreGraphics (works even when AppKit's screen list is
+    /// incomplete), with frames converted to AppKit global coordinates.
+    private func activeDisplays() -> [DisplayInfo] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return [] }
+        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        var out: [DisplayInfo] = []
+        for id in ids.prefix(Int(count)) {
+            if CGDisplayIsInMirrorSet(id) != 0 && CGDisplayMirrorsDisplay(id) != 0 { continue }
+            let b = CGDisplayBounds(id)   // top-left origin, y down
+            let frame = NSRect(x: b.origin.x,
+                               y: mainBounds.height - (b.origin.y + b.height),
+                               width: b.width, height: b.height)
+            out.append(DisplayInfo(id: id, frame: frame,
+                                   pixels: CGSize(width: CGFloat(CGDisplayPixelsWide(id)),
+                                                  height: CGFloat(CGDisplayPixelsHigh(id))),
+                                   builtin: CGDisplayIsBuiltin(id) != 0))
+        }
+        return out
+    }
+
+    private func appKitDisplays() -> [DisplayInfo] {
+        var out: [DisplayInfo] = []
+        for s in NSScreen.screens {
+            guard let id = displayID(of: s) else { continue }
+            out.append(DisplayInfo(id: id, frame: s.frame, pixels: s.frame.size,
+                                   builtin: CGDisplayIsBuiltin(id) != 0))
+        }
+        return out
+    }
+
+    /// Which display is this view on? Returns nil while that cannot be determined yet.
+    private func currentDisplay(_ displays: [DisplayInfo]) -> CGDirectDisplayID? {
+        guard let win = window else { return nil }
+        if let scr = win.screen, let id = displayID(of: scr) { return id }
+        // Window exists but reports no screen: locate it by its frame.
+        let wf = win.frame
+        let center = NSPoint(x: wf.midX, y: wf.midY)
+        if let d = displays.first(where: { $0.frame.contains(center) }) { return d.id }
+        var best: (CGDirectDisplayID, CGFloat)? = nil
+        for d in displays {
+            let i = d.frame.intersection(wf)
+            let a = i.isNull ? 0 : i.width * i.height
+            if a > 0 && (best == nil || a > best!.1) { best = (d.id, a) }
+        }
+        return best?.0
     }
 
     private func bayNames() -> [String] {
-        if isUltrawide() { return ["left", "right"] }
-        if isPreview { return ["left"] }
-        guard let screen = window?.screen, let did = displayID(of: screen) else {
-            // No screen yet: 16:10 laptop panels are ~1.6, external 4K panels ~1.78.
-            let s = bounds.size
-            if s.height > 0 && s.width / s.height < 1.68 { return ["laptop"] }
+        if isUltrawideView() {
+            debugInfo = "view=ultrawide"
+            return ["left", "right"]
+        }
+        if isPreview {
+            debugInfo = "preview=1"
             return ["left"]
         }
-        if CGDisplayIsBuiltin(did) != 0 { return ["laptop"] }
-        let externals = NSScreen.screens
-            .filter { s in
-                guard let d = displayID(of: s) else { return false }
-                return CGDisplayIsBuiltin(d) == 0 && !(s.frame.height > 0 && s.frame.width / s.frame.height >= 2.6)
-            }
-            .sorted { $0.frame.origin.x < $1.frame.origin.x }
-        if externals.count >= 2, let idx = externals.firstIndex(of: screen) {
+        var displays = activeDisplays()
+        if displays.isEmpty { displays = appKitDisplays() }
+        let did = currentDisplay(displays)
+        let list = displays.map { d in
+            String(format: "%u@%d,%d:%dx%d%@", d.id, Int(d.frame.origin.x), Int(d.frame.origin.y),
+                   Int(d.pixels.width), Int(d.pixels.height), d.builtin ? "b" : "")
+        }.joined(separator: ";")
+
+        guard let id = did else {
+            // Screen not known yet (window not attached). Guess from the view aspect for
+            // now and re-resolve in viewDidMoveToWindow / startAnimation / screen changes.
+            let s = bounds.size
+            let guess = (s.height > 0 && s.width / s.height < 1.68) ? "laptop" : "left"
+            debugInfo = "screen=unknown&guess=\(guess)&disp=\(list)"
+            return [guess]
+        }
+        let me = displays.first(where: { $0.id == id })
+        debugInfo = "screen=\(id)&x=\(Int(me?.frame.origin.x ?? 0))&y=\(Int(me?.frame.origin.y ?? 0))"
+            + "&builtin=\((me?.builtin ?? false) ? 1 : 0)&disp=\(list)"
+        if let m = me, m.builtin { return ["laptop"] }
+        if me == nil && CGDisplayIsBuiltin(id) != 0 { return ["laptop"] }
+
+        var externals = displays.filter { !$0.builtin && !$0.isUltrawide }
+        externals.sort { a, b in
+            if a.frame.origin.x != b.frame.origin.x { return a.frame.origin.x < b.frame.origin.x }
+            if a.frame.origin.y != b.frame.origin.y { return a.frame.origin.y < b.frame.origin.y }
+            return a.id < b.id
+        }
+        // Match by display ID, never by NSScreen object identity.
+        if externals.count >= 2, let idx = externals.firstIndex(where: { $0.id == id }) {
             return idx == 0 ? ["left"] : ["right"]
         }
         return ["left"]
@@ -416,9 +503,24 @@ final class HAL9000View: ScreenSaverView {
         let names = bayNames()
         let sig = names.joined(separator: ",")
         if sig == baySig && !bays.isEmpty { return }
+        let changed = !bays.isEmpty
         baySig = sig
+        if changed {
+            // Drop anything loaded for the old carousel.
+            generation += 1
+        }
         bays = names.map { Bay(name: $0, phase: (names.count == 2 && $0 == "right") ? kRightBayPhase : 0) }
         applyConfig()
+        needsDisplay = true
+    }
+
+    private func observeScreenChanges() {
+        guard screenObserver == nil, let win = window else { return }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didChangeScreenNotification, object: win, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.layoutBays()
+        }
     }
 
     private func bayRects() -> [NSRect] {
@@ -435,13 +537,18 @@ final class HAL9000View: ScreenSaverView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { layoutBays() }
+        if window != nil {
+            observeScreenChanges()
+            layoutBays()
+            refreshConfigIfNeeded(force: false)
+        }
     }
 
     override func startAnimation() {
         super.startAnimation()
         running = true
         startedAt = nowSeconds()
+        observeScreenChanges()
         layoutBays()
         refreshConfigIfNeeded(force: true)
         needsDisplay = true
@@ -486,8 +593,14 @@ final class HAL9000View: ScreenSaverView {
         if !force && now - lastConfigFetch < kConfigRefresh { return }
         lastConfigFetch = now
         configLoading = true
+        layoutBays()
         let gen = generation
-        PageStore.shared.fetch(server, "/hal/screensaver/config/" + setup) { [weak self] data, _ in
+        var q = "?v=1.1.1&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
+            + "&w=" + String(Int(bounds.width)) + "&h=" + String(Int(bounds.height))
+        if !debugInfo.isEmpty { q += "&" + debugInfo }
+        let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: ";@,"))
+        q = q.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        PageStore.shared.fetch(server, "/hal/screensaver/config/" + setup + q) { [weak self] data, _ in
             guard let self = self else { return }
             self.configLoading = false
             guard gen == self.generation else { return }
