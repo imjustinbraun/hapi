@@ -573,6 +573,33 @@ final class HAL9000View: ScreenSaverView {
         return nil
     }
 
+    /// Match a window frame against Quartz display bounds: exact bounds first, then
+    /// the display containing the frame's center.
+    private func displayForQuartzWindowFrame(_ wf: NSRect) -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return nil }
+        let r = CGRect(x: wf.origin.x, y: wf.origin.y, width: wf.width, height: wf.height)
+        let active = Array(ids.prefix(Int(count)))
+        for id in active {
+            let b = CGDisplayBounds(id)
+            if abs(b.origin.x - r.origin.x) <= 2 && abs(b.origin.y - r.origin.y) <= 2
+                && abs(b.width - r.width) <= 2 && abs(b.height - r.height) <= 2 {
+                return id
+            }
+        }
+        // Origin (0,0) in Quartz is the main display's top-left; a display-local frame
+        // on another screen would also start at (0,0), so only trust containment when
+        // the origin is not (0,0) or the size matches the main display.
+        let atOrigin = abs(r.origin.x) < 0.5 && abs(r.origin.y) < 0.5
+        let mainB = CGDisplayBounds(CGMainDisplayID())
+        if atOrigin && !(abs(mainB.width - r.width) <= 2 && abs(mainB.height - r.height) <= 2) { return nil }
+        let c = CGPoint(x: r.midX, y: r.midY)
+        for id in active where CGDisplayBounds(id).contains(c) { return id }
+        return nil
+    }
+
     private func windowServerBounds(_ win: NSWindow) -> CGRect? {
         let n = win.windowNumber
         if n <= 0 { return nil }
@@ -607,6 +634,14 @@ final class HAL9000View: ScreenSaverView {
 
         if let id = wsID { return (id, "ws") }
 
+        // Empty frame: window not placed yet; don't guess.
+        if wf.width < 1 || wf.height < 1 { return (nil, "emptyframe") }
+
+        // macOS 27 legacyScreenSaver reports window.frame for external displays in
+        // Quartz coordinates (top-left origin, y down), e.g. (-831, -1890, 3360, 1890)
+        // which equals CGDisplayBounds of that display. Match against CGDisplayBounds.
+        if let id = displayForQuartzWindowFrame(wf) { return (id, "qwf") }
+
         // AppKit frames of NSScreen, never mixed with Quartz coordinates.
         var appkit: [DisplayInfo] = []
         for sc in NSScreen.screens {
@@ -621,7 +656,9 @@ final class HAL9000View: ScreenSaverView {
         // located this way; only trust frames that are not at the global origin, or that
         // sit on the main display which is the only one at (0,0).
         let localOrigin = abs(wf.origin.x) < 0.5 && abs(wf.origin.y) < 0.5
-        if !localOrigin {
+        let mainScreen = NSScreen.screens.first
+        let sizeIsMain = mainScreen.map { abs($0.frame.width - wf.width) <= 2 && abs($0.frame.height - wf.height) <= 2 } ?? false
+        if !localOrigin || sizeIsMain {
             if let id = displayForAppKitRect(globalView, appkit) { return (id, "vf") }
             if let id = displayForAppKitRect(wf, appkit) { return (id, "wf") }
         }
@@ -648,6 +685,10 @@ final class HAL9000View: ScreenSaverView {
         registerSelf()
         let (did, how) = currentDisplay()
         unresolvedExternal = false
+        if window == nil {
+            unregisterSelf()
+            CrossProcessSlots.release(token: myToken())
+        }
         let list = displays.map { d in
             String(format: "%u@%d,%d:%dx%d%@", d.id, Int(d.frame.origin.x), Int(d.frame.origin.y),
                    Int(d.pixels.width), Int(d.pixels.height), d.builtin ? "b" : "")
@@ -660,7 +701,7 @@ final class HAL9000View: ScreenSaverView {
             let guess = (s.height > 0 && s.width / s.height < 1.68) ? "laptop" : "left"
             var chosen = guess
             var howAssigned = "guess"
-            if guess != "laptop" {
+            if guess != "laptop" && how != "emptyframe" {
                 unresolvedExternal = true
                 chosen = assignUnresolvedExternal(displays)
                 howAssigned = "slot"
@@ -825,6 +866,10 @@ final class HAL9000View: ScreenSaverView {
         if newWindow == nil {
             running = false
             generation += 1
+            // A closed window must not keep an unresolved-slot claim.
+            unregisterSelf()
+            unresolvedExternal = false
+            CrossProcessSlots.release(token: myToken())
         }
         super.viewWillMove(toWindow: newWindow)
     }
@@ -856,7 +901,7 @@ final class HAL9000View: ScreenSaverView {
         configLoading = true
         layoutBays()
         let gen = generation
-        var q = "?v=1.1.2&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
+        var q = "?v=1.1.3&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
             + "&w=" + String(Int(bounds.width)) + "&h=" + String(Int(bounds.height))
         if !debugInfo.isEmpty { q += "&" + debugInfo }
         let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: ";@,"))
