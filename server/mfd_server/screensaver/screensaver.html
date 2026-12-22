@@ -1,0 +1,438 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HAL 9000 Screensaver</title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; background:#000; overflow:hidden; cursor:none; }
+  #stage { position:fixed; inset:0; background:#000; display:flex; }
+  .bay { position:relative; flex:1 1 0; background:#000; overflow:hidden; }
+  .bay canvas { position:absolute; left:0; top:0; }
+  #divider { display:none; background:#050505; box-shadow:0 0 0 1px #000, inset 1px 0 0 #1a1a1a, inset -1px 0 0 #1a1a1a; }
+  #stage.dual #divider { display:block; width:6px; flex:0 0 6px; }
+  #offline { position:fixed; right:14px; bottom:10px; color:#3a3a3a; font:12px ui-monospace, Menlo, monospace; letter-spacing:2px; display:none; }
+</style>
+</head>
+<body>
+<div id="stage"><div class="bay" id="bayA"></div><div id="divider"></div><div class="bay" id="bayB"></div></div>
+<div id="offline">CACHED</div>
+<script>
+"use strict";
+// HAL 9000 / USS Discovery screensaver. Replays the Pi client's HAL compositor
+// (mfd_hal.c): background, reveal rectangles (instant / left-to-right / top-to-bottom),
+// and randomized annunciator plate flicker.
+const params = new URLSearchParams(location.search);
+// Server origin: served over http(s) -> same origin. Loaded from the .saver bundle
+// (custom scheme) -> ?server=http://host:8765
+let SERVER = (location.protocol === "http:" || location.protocol === "https:") ? location.origin : "";
+// Inside the macOS .saver the app is served from hal9000://app and the native side
+// proxies /hal/... requests to the display server, so requests stay same-origin.
+if (location.protocol === "hal9000:") SERVER = "hal9000://app";
+else if (params.get("server")) SERVER = params.get("server").replace(/\/+$/, "");
+const SETUP = (params.get("setup") || "office").toLowerCase() === "downstairs" ? "downstairs" : "office";
+let BAY = (params.get("bay") || "auto").toLowerCase();
+const DEBUG = params.get("debug") === "1";
+const W = 1920, H = 1080;
+const CUT_MS = 220;            // brief clear to background between pages
+const CONFIG_REFRESH_MS = 30000;
+const DATA_REFRESH_MS = 30000;
+
+// ---------------- IndexedDB cache (offline playback) ----------------
+const DB = {
+  db: null,
+  open() {
+    return new Promise((res) => {
+      // Never let a stuck IndexedDB open (e.g. headless or private contexts) block drawing.
+      const guard = setTimeout(() => res(DB.db), 1500);
+      const done = (v) => { clearTimeout(guard); res(v); };
+      try {
+        const rq = indexedDB.open("hal9000-screensaver", 1);
+        rq.onupgradeneeded = () => { rq.result.createObjectStore("kv"); };
+        rq.onsuccess = () => { DB.db = rq.result; done(DB.db); };
+        rq.onerror = () => done(null);
+        rq.onblocked = () => done(null);
+      } catch (e) { done(null); }
+    });
+  },
+  get(key) {
+    return new Promise((res) => {
+      if (!DB.db) return res(undefined);
+      try {
+        const tx = DB.db.transaction("kv", "readonly").objectStore("kv").get(key);
+        tx.onsuccess = () => res(tx.result);
+        tx.onerror = () => res(undefined);
+      } catch (e) { res(undefined); }
+    });
+  },
+  put(key, val) {
+    return new Promise((res) => {
+      if (!DB.db) return res(false);
+      try {
+        const tx = DB.db.transaction("kv", "readwrite").objectStore("kv").put(val, key);
+        tx.onsuccess = () => res(true);
+        tx.onerror = () => res(false);
+      } catch (e) { res(false); }
+    });
+  }
+};
+
+let online = true;
+function setOnline(v) {
+  if (online === v) return;
+  online = v;
+  document.getElementById("offline").style.display = v ? "none" : "block";
+}
+
+async function fetchTimeout(url, opts = {}, ms = 8000) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, Object.assign({ signal: ctl.signal, cache: "no-cache" }, opts)); }
+  finally { clearTimeout(t); }
+}
+
+async function getJSON(path, cacheKey) {
+  if (SERVER) {
+    try {
+      const r = await fetchTimeout(SERVER + path);
+      if (r.ok) {
+        const j = await r.json();
+        setOnline(true);
+        if (cacheKey) DB.put(cacheKey, j);
+        return j;
+      }
+    } catch (e) { /* fall through to cache */ }
+  }
+  setOnline(false);
+  if (cacheKey) {
+    const c = await DB.get(cacheKey);
+    if (c) return c;
+  }
+  return null;
+}
+
+const imgMem = new Map();   // url -> Promise<ImageBitmap|HTMLImageElement>
+async function decodeBlob(blob) {
+  if (window.createImageBitmap) {
+    try { return await createImageBitmap(blob); } catch (e) {}
+  }
+  return await new Promise((res, rej) => {
+    const u = URL.createObjectURL(blob);
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = rej;
+    im.src = u;
+  });
+}
+
+async function getImage(path, cacheKey) {
+  if (imgMem.has(cacheKey)) return imgMem.get(cacheKey);
+  const p = (async () => {
+    if (SERVER) {
+      try {
+        const r = await fetchTimeout(SERVER + path, {}, 15000);
+        if (r.ok) {
+          const blob = await r.blob();
+          setOnline(true);
+          DB.put(cacheKey, blob);
+          return await decodeBlob(blob);
+        }
+      } catch (e) { /* cache */ }
+    }
+    setOnline(false);
+    const blob = await DB.get(cacheKey);
+    if (blob) return await decodeBlob(blob);
+    return null;
+  })();
+  imgMem.set(cacheKey, p);
+  p.then((v) => { if (!v) imgMem.delete(cacheKey); }).catch(() => imgMem.delete(cacheKey));
+  return p;
+}
+
+const bgMem = new Map();
+async function getBackground(pal) {
+  if (bgMem.has(pal)) return bgMem.get(pal);
+  const img = await getImage("/hal/screensaver/bg/" + encodeURIComponent(pal) + ".png", "bg:" + pal);
+  if (img) bgMem.set(pal, img);
+  return img;
+}
+
+async function loadPage(clientId, pageId) {
+  const meta = await getJSON("/hal/screensaver/page/" + encodeURIComponent(clientId) + "/" + encodeURIComponent(pageId) + ".json",
+                             "meta:" + clientId + ":" + pageId);
+  if (!meta) return null;
+  const fg = await getImage(meta.fg_url || ("/hal/screensaver/fg/" + clientId + "/" + pageId + ".png"),
+                            "fg:" + clientId + ":" + pageId + ":" + meta.hash);
+  const bg = await getBackground(meta.palette || "teal");
+  if (!fg || !bg) return null;
+  return { meta, fg, bg, pageId, clientId };
+}
+
+// ---------------- HAL compositor (port of mfd_hal_draw) ----------------
+function u32(x) { return x >>> 0; }
+function flickerLit(seed, el) {
+  const step = Math.floor(el / 110) >>> 0;
+  let hash = u32(Math.imul(seed >>> 0, 7919) + Math.imul(step, 2654435761));
+  hash = u32(hash ^ (hash >>> 13));
+  hash = u32(Math.imul(hash, 1274126177));
+  return ((hash >>> 16) % 100) < 52;
+}
+
+function drawHal(ctx, page, el, video) {
+  const { bg, fg, meta } = page;
+  ctx.globalAlpha = 1;
+  ctx.drawImage(bg, 0, 0, W, H);
+  for (const r of meta.reveals || []) {
+    if (el < r.t0) continue;
+    let rw = r.w, rh = r.h;
+    if (r.dur > 0 && el < r.t0 + r.dur) {
+      const p = (el - r.t0) / r.dur;
+      if (r.dir === 1) rw = Math.floor(r.w * p);
+      else if (r.dir === 2) rh = Math.floor(r.h * p);
+    }
+    if (rw <= 0 || rh <= 0) continue;
+    ctx.drawImage(fg, r.x, r.y, rw, rh, r.x, r.y, rw, rh);
+  }
+  // Live camera video sits inside the HAL optical frame (camera pages only).
+  if (video && meta.video) {
+    const v = meta.video;
+    const ready = video.readyState >= 2 && video.videoWidth > 0;
+    if (ready && el >= 350) {
+      ctx.drawImage(video, v.x + 2, v.y + 2, v.w - 4, v.h - 4);
+    }
+  }
+  for (const b of meta.blinks || []) {
+    if (el < b.t0) continue;
+    let inFlicker = false;
+    if (el < b.t0 + b.burst) inFlicker = true;
+    else if (b.period > 0 && b.idle_burst > 0) {
+      const ph = (el - b.t0 - b.burst) % b.period;
+      if (ph < b.idle_burst) inFlicker = true;
+    }
+    if (!inFlicker) continue;
+    if (flickerLit(b.seed, el)) continue;
+    const pct = Math.max(0, Math.min(100, b.dim)) / 100;
+    ctx.drawImage(bg, b.x, b.y, b.w, b.h, b.x, b.y, b.w, b.h);
+    ctx.globalAlpha = pct;
+    ctx.drawImage(fg, b.x, b.y, b.w, b.h, b.x, b.y, b.w, b.h);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---------------- One carousel bay ----------------
+class Bay {
+  constructor(host, bayName, phaseMs) {
+    this.host = host;
+    this.bayName = bayName;
+    this.canvas = document.createElement("canvas");
+    this.canvas.width = W; this.canvas.height = H;
+    host.appendChild(this.canvas);
+    this.ctx = this.canvas.getContext("2d", { alpha: false });
+    this.ctx.fillStyle = "#000"; this.ctx.fillRect(0, 0, W, H);
+    this.rotation = [];
+    this.clientId = null;
+    this.idx = 0;
+    this.page = null;
+    this.pageStart = 0;
+    this.pageDwell = 30000;
+    this.clearUntil = 0;
+    this.phaseMs = phaseMs || 0;
+    this.video = null;
+    this.videoPage = null;
+    this.loading = false;
+    this.lastDataRefresh = 0;
+    this.started = false;
+    this.resize();
+  }
+  resize() {
+    const bw = this.host.clientWidth, bh = this.host.clientHeight;
+    const s = Math.min(bw / W, bh / H);
+    const cw = Math.round(W * s), ch = Math.round(H * s);
+    this.canvas.style.width = cw + "px";
+    this.canvas.style.height = ch + "px";
+    this.canvas.style.left = Math.round((bw - cw) / 2) + "px";
+    this.canvas.style.top = Math.round((bh - ch) / 2) + "px";
+  }
+  setRotation(clientId, rotation) {
+    const sig = clientId + "|" + JSON.stringify(rotation);
+    if (sig === this.rotSig) return;
+    const first = !this.rotSig;
+    this.rotSig = sig;
+    this.clientId = clientId;
+    this.rotation = (rotation || []).filter(r => r && r.id);
+    if (this.idx >= this.rotation.length) this.idx = 0;
+    if (!first) { this.clearUntil = performance.now() + CUT_MS; this.pageStart = this.clearUntil; }
+  }
+  stopVideo() {
+    if (this.video) {
+      try { this.video.pause(); this.video.removeAttribute("src"); this.video.load(); } catch (e) {}
+      this.video.remove();
+    }
+    this.video = null;
+    this.videoPage = null;
+  }
+  startVideo(page) {
+    const v = page.meta.video;
+    if (!v || !v.url || !SERVER || !online) { this.stopVideo(); return; }
+    if (this.video && this.videoPage === page.pageId) return;
+    this.stopVideo();
+    const el = document.createElement("video");
+    el.muted = true; el.autoplay = true; el.playsInline = true;
+    el.setAttribute("playsinline", ""); el.setAttribute("muted", "");
+    el.style.display = "none";
+    el.src = SERVER + v.url;
+    this.host.appendChild(el);
+    el.play().catch(() => {});
+    this.video = el;
+    this.videoPage = page.pageId;
+  }
+  async advance(now) {
+    if (this.loading || !this.rotation.length) return;
+    this.loading = true;
+    try {
+      const n = this.rotation.length;
+      for (let k = 0; k < n; k++) {
+        const i = (this.idx + k) % n;
+        const entry = this.rotation[i];
+        const page = await loadPage(this.clientId, entry.id);
+        if (page) {
+          const hadPage = !!this.page;
+          this.page = page;
+          this.idx = (i + 1) % n;
+          const t = performance.now();
+          this.clearUntil = hadPage ? t + CUT_MS : t;
+          this.pageStart = this.clearUntil;
+          this.pageDwell = Math.max(5, Number(entry.dwell_s) || 25) * 1000;
+          this.lastDataRefresh = t;
+          if (page.meta.video) this.startVideo(page); else this.stopVideo();
+          this.started = true;
+          return;
+        }
+      }
+      // Nothing loadable (offline with empty cache): retry later.
+      this.pageStart = performance.now();
+      this.pageDwell = 5000;
+    } finally { this.loading = false; }
+  }
+  async refreshData(now) {
+    if (!this.page || !SERVER || now - this.lastDataRefresh < DATA_REFRESH_MS) return;
+    this.lastDataRefresh = now;
+    const cur = this.page;
+    const meta = await getJSON("/hal/screensaver/page/" + cur.clientId + "/" + cur.pageId + ".json",
+                               "meta:" + cur.clientId + ":" + cur.pageId);
+    if (!meta || meta.hash === cur.meta.hash || this.page !== cur) return;
+    const fg = await getImage(meta.fg_url, "fg:" + cur.clientId + ":" + cur.pageId + ":" + meta.hash);
+    const bg = await getBackground(meta.palette || "teal");
+    if (fg && bg && this.page === cur) this.page = { meta, fg, bg, pageId: cur.pageId, clientId: cur.clientId };
+  }
+  frame(now) {
+    if (!this.started && !this.loading && this.rotation.length) {
+      if (!this.firstAt) this.firstAt = now + this.phaseMs;
+      if (now >= this.firstAt) this.advance(now);
+    }
+    const ctx = this.ctx;
+    if (!this.page) return;
+    if (this.started && !this.loading && now >= this.pageStart + this.pageDwell) {
+      this.advance(now);
+    }
+    if (now < this.clearUntil) {
+      ctx.drawImage(this.page.bg, 0, 0, W, H);
+      return;
+    }
+    drawHal(ctx, this.page, now - this.pageStart, this.video);
+    this.refreshData(now);
+  }
+}
+
+// ---------------- Layout ----------------
+function chooseBays() {
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  if (BAY === "dual") return ["left", "right"];
+  if (BAY === "left" || BAY === "right" || BAY === "laptop") {
+    if (BAY !== "laptop" || aspect < 2.6) return [BAY];
+  }
+  if (aspect >= 2.6) return ["left", "right"];
+  if (BAY === "left" || BAY === "right" || BAY === "laptop") return [BAY];
+  // auto on a single normal screen: built-in laptop panels are 16:10 (~1.6),
+  // external 4K panels are 16:9 (~1.78).
+  if (aspect < 1.68) return ["laptop"];
+  const scr = window.screen || {};
+  const left = (typeof scr.availLeft === "number") ? scr.availLeft : (window.screenX || 0);
+  const sw = scr.width || window.innerWidth;
+  // A display placed to the right of another starts at x >= its own width (points).
+  if (left >= sw * 0.9 && left > 0) return ["right"];
+  return ["left"];
+}
+
+const bays = [];
+function layout() {
+  const want = chooseBays();
+  const stage = document.getElementById("stage");
+  const sig = want.join(",");
+  if (stage.dataset.sig !== sig) {
+    stage.dataset.sig = sig;
+    for (const b of bays) { b.stopVideo(); b.canvas.remove(); }
+    bays.length = 0;
+    stage.classList.toggle("dual", want.length === 2);
+    document.getElementById("bayB").style.display = want.length === 2 ? "" : "none";
+    want.forEach((name, i) => {
+      const host = document.getElementById(i === 0 ? "bayA" : "bayB");
+      // Right bay starts its first page a little later so the two bays never print in lockstep.
+      bays.push(new Bay(host, name, name === "right" ? 4000 : 0));
+    });
+    applyConfig();
+  }
+  for (const b of bays) b.resize();
+}
+
+let config = null;
+function applyConfig() {
+  if (!config || !config.bays) return;
+  for (const b of bays) {
+    const c = config.bays[b.bayName] || config.bays.left;
+    if (c) b.setRotation(c.id, c.rotation);
+  }
+}
+
+// Warm the offline cache with every page in this setup's carousels (only pages not yet shown
+// get fetched), so a Mac that goes offline can still play its whole carousel.
+let prefetched = "";
+async function prefetchAll() {
+  if (!config || !config.bays || !SERVER || !online) return;
+  const want = [];
+  for (const c of Object.values(config.bays)) {
+    for (const r of c.rotation || []) want.push(c.id + "/" + r.id);
+  }
+  const sig = want.join(",");
+  if (sig === prefetched) return;
+  prefetched = sig;
+  for (const k of [...new Set(want)]) {
+    const [cid, pid] = k.split("/");
+    try { await loadPage(cid, pid); } catch (e) {}
+    if (!online) { prefetched = ""; return; }
+  }
+}
+
+async function refreshConfig() {
+  const c = await getJSON("/hal/screensaver/config/" + SETUP, "config:" + SETUP);
+  if (c) { config = c; applyConfig(); prefetchAll(); }
+}
+
+function loop(now) {
+  for (const b of bays) {
+    try { b.frame(now); } catch (e) { if (DEBUG) console.error(e); }
+  }
+  requestAnimationFrame(loop);
+}
+
+(async function main() {
+  await DB.open();
+  layout();
+  window.addEventListener("resize", layout);
+  await refreshConfig();
+  setInterval(refreshConfig, CONFIG_REFRESH_MS);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

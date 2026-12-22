@@ -560,4 +560,6 @@ class MFDServer:
         setup_configurator(app, self)
         from .viewer import setup_viewer
         setup_viewer(app, self)
+        from .screensaver import setup_screensaver
+        setup_screensaver(app, self)
         return app

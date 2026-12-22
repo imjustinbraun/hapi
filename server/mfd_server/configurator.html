@@ -48,6 +48,12 @@
   .party h2 { color:#6fe0ff; letter-spacing:2px; }
   .party button.hal-btn { color:#fff; background:#1c4566; border-color:#4aa3d0; font-weight:bold; padding:8px 18px; letter-spacing:1px; }
   .party button.hal-btn.on { background:#9a2342; border-color:#ff7090; }
+  .ss-head { grid-column: 1 / -1; margin:6px 0 -8px; padding:10px 14px; border:1px solid #2a5a7a; border-radius:6px; background:#091522; }
+  .ss-head h2 { margin:0; color:#6fe0ff; letter-spacing:2px; font-size:16px; }
+  .ss-head .meta { margin:4px 0 0; }
+  .ss-head a { color:var(--cyan); }
+  section.ss { border-color:#2a5a7a; }
+  section.ss h2 { color:#6fe0ff; }
 </style>
 </head>
 <body>
@@ -117,6 +123,19 @@ function render() {
   const main = document.getElementById("screens");
   main.replaceChildren();
   for (const s of state.data.screens) main.append(renderScreen(s));
+  const ss = state.data.screensavers || [];
+  if (ss.length) {
+    const head = el("div", { class: "ss-head" },
+      el("h2", {}, "MAC SCREENSAVERS \u00b7 HAL 9000"),
+      el("div", { class: "meta" }, "Six HAL 9000 carousels for the Mac screensavers: three for the Office Mac (ultrawide left half, ultrawide right half, laptop display) and three for the Downstairs Mac (left 4K, right 4K, laptop display). They always use the HAL 9000 look, whether or not Party Mode is on for the TVs, and never change the TVs. Saved changes reach a running screensaver within about 30 seconds. Preview: ",
+        el("a", { href: "/hal/screensaver/?setup=office&bay=dual", target: "_blank" }, "Office ultrawide"), " \u00b7 ",
+        el("a", { href: "/hal/screensaver/?setup=office&bay=laptop", target: "_blank" }, "Office laptop"), " \u00b7 ",
+        el("a", { href: "/hal/screensaver/?setup=downstairs&bay=left", target: "_blank" }, "Downstairs left 4K"), " \u00b7 ",
+        el("a", { href: "/hal/screensaver/?setup=downstairs&bay=right", target: "_blank" }, "Downstairs right 4K"), " \u00b7 ",
+        el("a", { href: "/hal/screensaver/?setup=downstairs&bay=laptop", target: "_blank" }, "Downstairs laptop")));
+    main.append(head);
+    for (const s of ss) main.append(renderScreen(s));
+  }
 }
 
 function renderScreen(s) {
@@ -124,8 +143,10 @@ function renderScreen(s) {
   const rot = edit.rotation;
   const sec = el("section");
   sec.append(el("h2", {}, s.name.toUpperCase()));
-  const status = (s.connected ? "connected, showing " + (s.current_page || "?") : "not connected") +
-    " · source: " + s.source + (s.connected && s.sent_rotation ? " · TV rotation: " + s.sent_rotation.join(" ") : "");
+  if (s.screensaver) sec.classList.add("ss");
+  const status = s.screensaver ? ("HAL 9000 screensaver carousel · source: " + s.source) :
+    ((s.connected ? "connected, showing " + (s.current_page || "?") : "not connected") +
+    " · source: " + s.source + (s.connected && s.sent_rotation ? " · TV rotation: " + s.sent_rotation.join(" ") : ""));
   sec.append(el("div", { class: "meta" }, s.id + " · " + status));
 
   const table = el("table");
@@ -161,7 +182,7 @@ function renderScreen(s) {
     el("button", { onclick: () => { rot.push({ id: addSel.value, dwell_s: 25 }); markDirty(s.id); rerender(); } }, "Add view"),
     el("button", { class: "primary", onclick: () => save(s.id) }, "Save"),
     el("button", { onclick: () => { delete state.edits[s.id]; rerender(); } }, "Undo edits"),
-    el("button", { onclick: () => resetDefault(s.id) }, "Restore original rotation"),
+    el("button", { onclick: () => resetDefault(s.id) }, s.screensaver ? "Restore default carousel" : "Restore original rotation"),
     el("span", { class: "dirty", id: "dirty-" + s.id }, edit.dirty ? "unsaved changes" : ""));
   sec.append(actions);
   const m = el("div", { class: "msg" + (edit.msg ? " " + edit.msg.kind : "") }, edit.msg ? edit.msg.text : "");
@@ -200,7 +221,7 @@ async function save(id) {
     state.data = res;
     delete state.edits[id];
     render();
-    state.edits[id].msg = { kind: "ok", text: "Saved. The TV picks this up within a few seconds." };
+    state.edits[id].msg = { kind: "ok", text: String(id).startsWith("mac-") ? "Saved. Running screensavers pick this up within about 30 seconds." : "Saved. The TV picks this up within a few seconds." };
     render();
     setTimeout(refresh, 6000);
   } catch (ex) {
@@ -228,7 +249,7 @@ async function refresh() {
   try {
     const d = await api("GET");
     state.data = d;
-    for (const s of d.screens) {
+    for (const s of d.screens.concat(d.screensavers || [])) {
       const e = state.edits[s.id];
       if (!e || !e.dirty) delete state.edits[s.id];
     }

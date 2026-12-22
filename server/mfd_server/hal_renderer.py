@@ -1187,3 +1187,123 @@ def render_hal_page(
 def get_cached_fg_zlib(client_id: str, page_id: str) -> bytes | None:
     entry = _fg_cache.get((client_id, page_id))
     return entry[2] if entry else None
+
+
+# =========================================================================
+# Mac screensaver support: 24-bit PNG output (no RGB565 banding) + metadata
+# =========================================================================
+# The Pi client composites a full 1920x1080 foreground image (background + readouts)
+# over the background using the reveal rectangles, so the screensaver does the same
+# with PNG versions of both images. Entries are keyed by content signature and kept
+# small: at most PNG_CACHE_MAX foregrounds.
+import io as _io
+
+PNG_CACHE_MAX = 16
+_png_cache: "dict[tuple[str, str], tuple[str, bytes, dict]]" = {}
+_bg_png_cache: dict[str, bytes] = {}
+
+
+def _png_bytes(img: Image.Image) -> bytes:
+    buf = _io.BytesIO()
+    img.save(buf, format="PNG", compress_level=6)
+    return buf.getvalue()
+
+
+def get_background_png(pal: str) -> bytes:
+    if pal not in PAL:
+        pal = "teal"
+    z = _bg_png_cache.get(pal)
+    if z is None:
+        z = _png_bytes(get_background_img(pal))
+        _bg_png_cache[pal] = z
+    return z
+
+
+def palette_for_page(page_id: str) -> str:
+    return {"d1": "teal", "g1": "blue", "g2": "blue", "g3": "royal", "t1": "mauve",
+            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red"}.get(page_id, "teal")
+
+
+def _fallback_page(page_id: str, client_id: str, tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    """HAL-styled placeholder for views that have no HAL 9000 rendering (a1, h1, ...)."""
+    pal = "blue"
+    P = PAL[pal]
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+    _header(d, P, "GAIA GARDENS  \u00b7  DISPLAY TERMINAL", "SYS 00", page_id.upper(),
+            "", _local_clock_str(tz_name), reveals=reveals, blinks=blinks, seed=11)
+    stext(d, (960, 520), "VIEW NOT AVAILABLE", F(ALDRICH, 64), P["ink"], 24, "mm")
+    stext(d, (960, 610), "IN HAL 9000 MODE", F(ALDRICH, 40), P["dim"], 16, "mm")
+    reveals.append(_rev(300, 460, 1320, 200, 350, 500, 1))
+    return img, pal, reveals, blinks
+
+
+def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: str) -> tuple[bytes, dict]:
+    """Return (foreground PNG bytes, metadata) for the screensaver.
+
+    Metadata: palette, hash, reveals, blinks, and for camera pages the video
+    rectangle in pixels plus the camera stream id (never the RTSP URL).
+    """
+    sig = _widgets_sig(widgets, tz_name) + ("|fb" if page_id not in HAL_PAGES else "")
+    key = (client_id, page_id)
+    hit = _png_cache.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1], hit[2]
+
+    if page_id == "d1":
+        img, pal, reveals, blinks = _render_d1(widgets, tz_name)
+    elif page_id == "g1":
+        img, pal, reveals, blinks = _render_g1(widgets, tz_name)
+    elif page_id == "g2":
+        img, pal, reveals, blinks = _render_g2(widgets, tz_name)
+    elif page_id == "g3":
+        img, pal, reveals, blinks = _render_g3(widgets, tz_name)
+    elif page_id == "t1":
+        img, pal, reveals, blinks = _render_t1(widgets, tz_name)
+    elif page_id == "t2":
+        img, pal, reveals, blinks = _render_t2(widgets, tz_name)
+    elif page_id in ("c1", "c2"):
+        img, pal, reveals, blinks = _render_cam(page_id, widgets, tz_name)
+    elif page_id == "n1":
+        img, pal, reveals, blinks = _render_n1(widgets, tz_name)
+    else:
+        img, pal, reveals, blinks = _fallback_page(page_id, client_id, tz_name)
+
+    png = _png_bytes(img)
+    meta: dict[str, Any] = {
+        "page_id": page_id,
+        "palette": pal,
+        "hash": hashlib.md5(png).hexdigest()[:12],
+        "w": W,
+        "h": H,
+        "reveals": reveals,
+        "blinks": blinks,
+        "hal": page_id in HAL_PAGES,
+    }
+    if page_id in ("c1", "c2"):
+        gx, gy = W // 48, H // 27
+        x0 = CAM_VIDEO_RECT[0] * gx
+        y0 = CAM_VIDEO_RECT[1] * gy
+        x1 = (CAM_VIDEO_RECT[0] + CAM_VIDEO_RECT[2]) * gx
+        y1 = (CAM_VIDEO_RECT[1] + CAM_VIDEO_RECT[3]) * gy
+        stream = None
+        for w in widgets:
+            if w.get("type") == "video" and w.get("stream_id"):
+                stream = str(w.get("stream_id"))
+                break
+        meta["video"] = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0, "stream": stream}
+    if len(_png_cache) >= PNG_CACHE_MAX and key not in _png_cache:
+        _png_cache.pop(next(iter(_png_cache)))
+    _png_cache[key] = (sig, png, meta)
+    return png, meta
+
+
+def get_cached_png(client_id: str, page_id: str, h: str | None = None) -> bytes | None:
+    hit = _png_cache.get((client_id, page_id))
+    if hit is None:
+        return None
+    if h and hit[2].get("hash") != h:
+        return None
+    return hit[1]

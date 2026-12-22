@@ -48,6 +48,53 @@ PAGE_NAMES: dict[str, str] = {
 # scheduled rows; it is not a rotation entry that can be configured.
 AUTO_PAGES: dict[str, str] = {"row": "Rowing preview (added automatically before rows)"}
 
+# Virtual "screens" for the HAL 9000 Mac screensavers. They are not Pi clients: nothing
+# connects for them, they never appear in /clients or the browser viewer's screen list,
+# and they are configured in their own "Mac Screensavers" part of the web configurator.
+# Each Mac setup has three carousels: left external display, right external display (or the
+# right half of the 32:9 ultrawide), and the built-in laptop display.
+SCREENSAVER_SCREENS: dict[str, str] = {
+    "mac-office-left": "Office Mac \u00b7 Left Bay (ultrawide left half)",
+    "mac-office-right": "Office Mac \u00b7 Right Bay (ultrawide right half)",
+    "mac-office-laptop": "Office Mac \u00b7 Laptop Display",
+    "mac-downstairs-left": "Downstairs Mac \u00b7 Left 4K",
+    "mac-downstairs-right": "Downstairs Mac \u00b7 Right 4K",
+    "mac-downstairs-laptop": "Downstairs Mac \u00b7 Laptop Display",
+}
+SCREENSAVER_SETUPS: dict[str, dict[str, str]] = {
+    "office": {"left": "mac-office-left", "right": "mac-office-right", "laptop": "mac-office-laptop"},
+    "downstairs": {"left": "mac-downstairs-left", "right": "mac-downstairs-right",
+                   "laptop": "mac-downstairs-laptop"},
+}
+SCREENSAVER_SETUP_NAMES: dict[str, str] = {"office": "Office Mac", "downstairs": "Downstairs Mac"}
+
+
+def _ss(seq: list[tuple[str, int]]) -> tuple[dict, ...]:
+    return tuple({"id": pid, "dwell_s": d, "enabled": True, "rotate": True} for pid, d in seq)
+
+
+# Defaults chosen so neighbouring bays differ in colour and content. Left and right bays use
+# different dwell times so they do not change pages in lockstep. Durations include the
+# ~3 s HAL print-in animation.
+SCREENSAVER_DEFAULTS: dict[str, tuple[dict, ...]] = {
+    "mac-office-left": _ss([("d1", 40), ("n1", 30), ("g3", 35)]),
+    "mac-office-right": _ss([("g2", 33), ("t1", 37), ("t2", 31)]),
+    "mac-office-laptop": _ss([("d1", 40), ("g2", 30), ("t1", 35), ("n1", 30)]),
+    "mac-downstairs-left": _ss([("d1", 40), ("g3", 35), ("t2", 30)]),
+    "mac-downstairs-right": _ss([("t1", 37), ("g2", 33), ("n1", 29)]),
+    "mac-downstairs-laptop": _ss([("g1", 35), ("d1", 40), ("t1", 35), ("n1", 30)]),
+}
+
+
+def is_screensaver(screen: str) -> bool:
+    return screen in SCREENSAVER_SCREENS
+
+
+def all_screens() -> dict[str, str]:
+    out = dict(SCREENS)
+    out.update(SCREENSAVER_SCREENS)
+    return out
+
 DWELL_MIN_S = 5      # client clamps dwell to 5..600 s
 DWELL_MAX_S = 600
 MAX_ROTATION_ENTRIES = 15   # client keeps at most 16 (MAX_ROT); leave one for the rowing preview
@@ -69,6 +116,8 @@ def _warn_once(key: str, msg: str) -> None:
 
 
 def default_pages(screen: str) -> list[dict]:
+    if screen in SCREENSAVER_DEFAULTS:
+        return [dict(p) for p in SCREENSAVER_DEFAULTS[screen]]
     from .pages import PROFILES
     prof = PROFILES.get(screen, PROFILES["ale-office"])
     return [dict(p) for p in prof.pages]
@@ -101,7 +150,7 @@ def _check_entry(e, where: str) -> dict:
 
 def validate_pages(pages, screen: str) -> list[dict]:
     """Validate a full page list for a screen; returns a normalized copy."""
-    if screen not in SCREENS:
+    if screen not in SCREENS and screen not in SCREENSAVER_SCREENS:
         raise RotationError(f"unknown screen {screen!r}")
     if not isinstance(pages, list):
         raise RotationError("pages must be a list")
@@ -173,7 +222,7 @@ def _read_file() -> dict | None:
 
 def pages_for(screen: str) -> list[dict] | None:
     """Configured page list for a known screen, or None to use the built-in default."""
-    if screen not in SCREENS:
+    if screen not in SCREENS and screen not in SCREENSAVER_SCREENS:
         return None
     data = _read_file()
     if not data:
@@ -245,7 +294,7 @@ def save_screen(screen: str, pages: list[dict]) -> None:
 
 def reset_screen(screen: str) -> None:
     """Remove a screen's override so it follows the built-in default again."""
-    if screen not in SCREENS:
+    if screen not in SCREENS and screen not in SCREENSAVER_SCREENS:
         raise RotationError(f"unknown screen {screen!r}")
     path = Path(SETTINGS_PATH)
     with _lock:

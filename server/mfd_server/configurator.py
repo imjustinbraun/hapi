@@ -125,9 +125,24 @@ def _screen_state(server, screen: str) -> dict:
     }
 
 
+def _screensaver_state(screen: str) -> dict:
+    pages = rot.current_pages(screen)
+    return {
+        "id": screen,
+        "name": rot.SCREENSAVER_SCREENS[screen],
+        "source": rot.source_for(screen),
+        "rotation": rot.rotation_of(pages),
+        "inactive": [],
+        "default_rotation": rot.rotation_of(rot.default_pages(screen)),
+        "screensaver": True,
+    }
+
+
 def _all_state(server) -> dict:
     return {
         "screens": [_screen_state(server, s) for s in rot.SCREENS],
+        "screensavers": [_screensaver_state(s) for s in rot.SCREENSAVER_SCREENS],
+        "screensaver_setups": {k: dict(v) for k, v in rot.SCREENSAVER_SETUPS.items()},
         "pages": [{"id": pid, "name": name} for pid, name in rot.PAGE_NAMES.items()],
         "dwell_min_s": rot.DWELL_MIN_S,
         "dwell_max_s": rot.DWELL_MAX_S,
@@ -216,7 +231,7 @@ def setup_configurator(app: web.Application, server) -> None:
         if not isinstance(body, dict):
             return web.json_response({"error": "body must be a JSON object"}, status=400)
         screen = body.get("screen")
-        if screen not in rot.SCREENS:
+        if screen not in rot.SCREENS and screen not in rot.SCREENSAVER_SCREENS:
             return web.json_response({"error": f"unknown screen {screen!r}"}, status=400)
         try:
             if body.get("reset") is True:
