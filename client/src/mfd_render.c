@@ -669,6 +669,80 @@ static void draw_tile(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ct
     if (has_hg) draw_tile_rh_gauge(fb, r, hg, stale);
 }
 
+/* Optional 24h firing strip under a barchart (d1 Gas Furnace Use, Dec 22, 2026).
+   timeline: {"label":"24H", "on":[[a,b],...] fractions 0..1 (0 = 24h ago, 1 = now),
+              "ticks":[{"p":frac,"l":"4P"},...]}
+   Drawn in the space freed by shrinking the bars (see draw_barchart). */
+#define MFD_TIMELINE_RESERVE 50
+
+static void draw_barchart_timeline(mfd_fb_t *fb, px_rect_t r, int gx, int gw, int base_y,
+                                   const mfd_json_val_t *tl, bool stale) {
+    const mfd_font_face_t *fl = mfd_font_nearest(16);
+    int label_bottom = base_y + 6 + fl->cell_h;
+    int sy = label_bottom + 7;          /* strip top */
+    int sh = 16;                        /* strip height */
+    int frame_bottom = r.y + r.h - 6;   /* inner edge of the frame border */
+    if (sy + sh + 3 + fl->cell_h > frame_bottom - 2) return;
+
+    /* Track: muted slate so idle time reads as a subtle bar on black. */
+    mfd_fb_fill_rect(fb, gx, sy, gw, sh, MFD_COL_DIM);
+    mfd_fb_stroke_rect(fb, gx - 1, sy - 1, gw + 2, sh + 2, 1, MFD_COL_GRAY);
+
+    const mfd_json_val_t *on = mfd_json_get(tl, "on");
+    mfd_color_t oc = stale ? MFD_COL_GRAY : MFD_COL_AMBER;
+    if (on && on->type == JSON_ARRAY) {
+        for (size_t i = 0; i < on->u.arr.len; i++) {
+            const mfd_json_val_t *seg = on->u.arr.items[i];
+            if (!seg || seg->type != JSON_ARRAY || seg->u.arr.len < 2) continue;
+            const mfd_json_val_t *a = seg->u.arr.items[0], *b = seg->u.arr.items[1];
+            if (!a || !b || a->type != JSON_NUMBER || b->type != JSON_NUMBER) continue;
+            double fa = a->u.n, fbv = b->u.n;
+            if (fbv <= 0.0 || fa >= 1.0) continue;
+            if (fa < 0.0) fa = 0.0;
+            if (fbv > 1.0) fbv = 1.0;
+            int xa = gx + (int)(fa * gw + 0.5);
+            int xb = gx + (int)(fbv * gw + 0.5);
+            /* Short firings stay visible: at least 3 px wide. */
+            if (xb - xa < 3) {
+                int mid = (xa + xb) / 2;
+                xa = mid - 1;
+                xb = xa + 3;
+                if (xa < gx) { xa = gx; xb = gx + 3; }
+                if (xb > gx + gw) { xb = gx + gw; xa = xb - 3; }
+            }
+            mfd_fb_fill_rect(fb, xa, sy + 1, xb - xa, sh - 2, oc);
+        }
+    }
+
+    /* "24H" tag in the left axis gutter, centred on the strip. */
+    const char *lab = mfd_json_str(tl, "label", "24H");
+    mfd_font_draw_aligned(fb, fl, r.x + 10, sy + sh / 2 - fl->cell_h / 2, 42, "right", lab, MFD_COL_GRAY);
+
+    /* Time ticks + labels (local clock hours every 4h). */
+    const mfd_json_val_t *ticks = mfd_json_get(tl, "ticks");
+    if (ticks && ticks->type == JSON_ARRAY) {
+        int last_right = -10000;
+        for (size_t i = 0; i < ticks->u.arr.len; i++) {
+            const mfd_json_val_t *tk = ticks->u.arr.items[i];
+            double pt = mfd_json_num(tk, "p", -1.0);
+            if (pt < 0.0 || pt > 1.0) continue;
+            int x = gx + (int)(pt * gw + 0.5);
+            mfd_fb_vline(fb, x, sy + sh + 1, 3, MFD_COL_GRAY);
+            const char *txt = mfd_json_str(tk, "l", "");
+            if (!txt[0]) continue;
+            int tw = mfd_font_measure(fl, txt);
+            int lx = x - tw / 2;
+            if (lx < gx - 4) lx = gx - 4;
+            if (lx + tw > gx + gw + 4) lx = gx + gw + 4 - tw;
+            if (lx < last_right + 6) continue;
+            mfd_font_draw(fb, fl, lx, sy + sh + 4, txt, MFD_COL_GRAY);
+            last_right = lx + tw;
+        }
+    }
+    /* "now" marker at the right end. */
+    mfd_fb_vline(fb, gx + gw, sy - 3, 3, MFD_COL_GRAY);
+}
+
 static void draw_barchart(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
     px_rect_t r = grid_rect(fb, w);
     bool stale = is_widget_stale(w, ctx);
@@ -686,6 +760,9 @@ static void draw_barchart(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_rende
     int gy = r.y + 54;
     int gw = r.w - 76;
     int gh = r.h - 94;
+    const mfd_json_val_t *tl = mfd_json_get(w, "timeline");
+    bool has_tl = tl && tl->type == JSON_OBJECT;
+    if (has_tl) gh -= MFD_TIMELINE_RESERVE;
     if (gw < 40 || gh < 30) return;
 
     double max_v = mfd_json_num(w, "max", 0);
@@ -734,6 +811,7 @@ static void draw_barchart(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_rende
             mfd_font_draw_aligned(fb, fl, sx, gy + gh + 6, slot_w, "center", lbl, MFD_COL_GRAY);
         }
     }
+    if (has_tl) draw_barchart_timeline(fb, r, gx, gw, gy + gh, tl, stale);
     if (stale) draw_stale_tag(fb, r);
 }
 

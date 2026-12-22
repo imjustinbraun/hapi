@@ -122,6 +122,9 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     "input_boolean.master_warning_silence",
 })
 
+# Gas furnace heat call (Nest hvac_action heating), used for the d1 24h timeline strip.
+FURNACE_TIMELINE_ENTITY = "binary_sensor.hvac_furnace_heating"
+
 HISTORY_ENTITIES: tuple[str, ...] = (
     # Room temperatures
     "sensor.wn1820b_temperature_8",
@@ -302,6 +305,10 @@ class HAStore:
         # Higher-resolution step series for the d1 tile sparklines (Dec 21, 2026).
         self.history_step: dict[str, Series24h] = {}
         self.furnace_daily: list[tuple[str, float]] = []
+        # 24h gas-furnace firing timeline for the d1 strip (Dec 22, 2026):
+        # (ts, state) events of binary_sensor.hvac_furnace_heating, state "on"/"off"/None.
+        self.furnace_events: list[tuple[int, str | None]] = []
+        self.furnace_events_ok: bool = False
         self.weather_forecast: list[dict] = []
         self.connected: bool = False
         self.last_event_ts: int = 0
@@ -554,6 +561,28 @@ class HAStore:
             out.append((ds, round(val, 2)))
         return out
 
+    async def _fetch_furnace_events(self, session: "aiohttp.ClientSession", headers: dict, now: datetime) -> None:
+        """Read-only: on/off history of the gas furnace heat call for the last ~26h."""
+        # Without end_time HA ends the window at start + 1 day, so a 26h lookback
+        # would silently drop the most recent ~2h. Always pass end_time=now.
+        start = quote((now - timedelta(hours=26)).strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
+        end = quote(now.strftime("%Y-%m-%dT%H:%M:%SZ"), safe="")
+        url = (f"{self.ha_url}/api/history/period/{start}?end_time={end}&filter_entity_id={FURNACE_TIMELINE_ENTITY}"
+               "&minimal_response&no_attributes")
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"history status {resp.status}")
+            payload = await resp.json()
+        events: list[tuple[int, str | None]] = []
+        for series_raw in payload or []:
+            for item in series_raw or []:
+                st = item.get("state")
+                ts = _parse_iso_ts(item.get("last_changed") or item.get("last_updated"))
+                events.append((ts, st if st in ("on", "off") else None))
+        events.sort(key=lambda e: e[0])
+        self.furnace_events = events
+        self.furnace_events_ok = True
+
     async def _history_loop(self) -> None:
         await asyncio.sleep(1.0)
         while not self._stop.is_set():
@@ -627,6 +656,12 @@ class HAStore:
                 self.furnace_daily = await self._fetch_furnace_daily(self.tz_name)
             except Exception as exc:
                 log.warning("Furnace statistics error: %s", exc)
+
+            # 2b. 24h furnace firing timeline (binary_sensor.hvac_furnace_heating on/off).
+            try:
+                await self._fetch_furnace_events(session, headers, now)
+            except Exception as exc:
+                log.warning("Furnace timeline history error: %s", exc)
 
             # 3. 6-day Weather Forecast (read-only service return_response)
             try:

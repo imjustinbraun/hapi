@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
             char hello[1024];
             snprintf(hello, sizeof(hello),
                      "{\"v\":1,\"t\":\"hello\",\"client_id\":\"%s\",\"token\":\"%s\",\"proto\":1,"
-                     "\"build\":\"mfd-client-c-0.4\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
+                     "\"build\":\"mfd-client-c-0.4.1\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
                      "\"caps\":{\"video\":[\"h264\"],\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
                      client_id, token, fb.width, fb.height);
             if (mfd_ws_send_text(&ws, hello, strlen(hello)) == 0) {

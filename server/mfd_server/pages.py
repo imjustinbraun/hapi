@@ -644,7 +644,7 @@ def build_page_d1(
         })
     today_h = store.get_float("sensor.hvac_furnace_heating_today")
     title_f = f"GAS FURNACE USE ({FURNACE_CHART_DAYS}D · TODAY {today_h:.1f}H)" if today_h is not None else f"GAS FURNACE USE ({FURNACE_CHART_DAYS}D HRS)"
-    widgets.append({
+    furnace_widget = {
         "id": "furnace_chart",
         "type": "barchart",
         "rect": [30, 12, 18, 7],
@@ -654,7 +654,13 @@ def build_page_d1(
         "ts": store.last_history_ts or now,
         "stale_after_s": 1800,
         "stale": False,
-    })
+    }
+    # Optional 24h firing strip under the daily bars (Justin, Dec 22, 2026).
+    # Clients/viewers that do not know "timeline" simply ignore the field.
+    tl = _furnace_timeline_24h(store, int(now), tz_name)
+    if tl is not None:
+        furnace_widget["timeline"] = tl
+    widgets.append(furnace_widget)
 
     # 6. Bottom-right bottom: 6-day Weather Forecast (x=24..48, y=19..25)
     fc_days = []
@@ -700,6 +706,74 @@ def build_page_d1(
     })
 
     return "HOUSE SYSTEMS", widgets
+
+
+def _furnace_timeline_24h(store: HAStore, now: int, tz_name: str) -> dict | None:
+    """Rolling last-24h on/off strip of the gas furnace heat call for the d1 chart.
+
+    Returns {"label", "on": [[start, end], ...] fractions 0..1 of the window
+    (0 = 24h ago, 1 = now), "ticks": [{"p", "l"}] at local clock hours divisible
+    by 4, "runs", "mins"}. Fractions are computed against the current time on
+    every page build, so the strip slides continuously between history refreshes.
+    """
+    if not getattr(store, "furnace_events_ok", False):
+        return None
+    span = 86400
+    t0 = now - span
+    ev = list(store.furnace_events)
+    # Fold in the live state so a firing that started after the last history
+    # refresh still shows (the websocket state updates immediately).
+    live = store.get("binary_sensor.hvac_furnace_heating")
+    live_state = getattr(live, "state", None) if live is not None else None
+    if live_state in ("on", "off"):
+        last_known = next((st for _ts, st in reversed(ev) if st in ("on", "off")), None)
+        if last_known != live_state:
+            ch = getattr(live, "last_changed_ts", 0) or now
+            ev.append((min(max(int(ch), ev[-1][0] if ev else 0), now), live_state))
+    # Build on-intervals over [t0, now].
+    runs: list[list[int]] = []
+    cur: str | None = None
+    cur_start = t0
+    # state in effect at t0
+    for ts, st in ev:
+        if ts <= t0:
+            cur = st
+        else:
+            break
+    for ts, st in ev:
+        if ts <= t0:
+            continue
+        if ts > now:
+            break
+        if cur == "on" and st != "on":
+            runs.append([cur_start, ts])
+        if st == "on" and cur != "on":
+            cur_start = ts
+        cur = st
+    if cur == "on":
+        runs.append([cur_start, now])
+    on = [[round((a - t0) / span, 4), round((b - t0) / span, 4)] for a, b in runs if b > a]
+    total_s = sum(b - a for a, b in runs if b > a)
+    tz = ZoneInfo(tz_name)
+    ticks = []
+    # local clock hours divisible by 4 within (t0, now)
+    start_local = datetime.fromtimestamp(t0, tz=tz).replace(minute=0, second=0, microsecond=0)
+    t = start_local
+    while t.timestamp() <= now:
+        ts = int(t.timestamp())
+        if ts > t0 and t.hour % 4 == 0:
+            h = t.hour
+            lbl = f"{12 if h % 12 == 0 else h % 12}{'A' if h < 12 else 'P'}"
+            ticks.append({"p": round((ts - t0) / span, 4), "l": lbl})
+        t = t + timedelta(hours=1)
+        # skip DST fold duplicates safely
+    return {
+        "label": "24H",
+        "on": on,
+        "ticks": ticks,
+        "runs": len(on),
+        "mins": int(round(total_s / 60)),
+    }
 
 
 def _detections_table(cam_key: str, tz_name: str, now: int) -> dict:
