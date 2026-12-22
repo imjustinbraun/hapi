@@ -1314,6 +1314,31 @@ def build_page_a1(
     return "ALE'S OFFICE", widgets
 
 
+def _h1_mode_text(ctrl) -> tuple[str, str | None]:
+    """H1 HVAC MODE: controller mode attribute (LIVE / DRY RUN / ...) plus the
+    current lever (state) and season/zone as a sub line."""
+    if ctrl is None or ctrl.state in ("unknown", "unavailable", ""):
+        return "--", None
+    attrs = ctrl.attributes or {}
+    mode = str(attrs.get("mode") or "").strip().upper()
+    lever = str(ctrl.state or "").strip().replace("_", " ").upper()
+    if not mode:
+        mode = lever or "--"
+        lever = ""
+    parts = []
+    if lever and lever != mode:
+        parts.append(lever)
+    season = str(attrs.get("season") or "").strip().upper()
+    zone = str(attrs.get("zone") or attrs.get("active_mode") or "").strip().upper()
+    if season:
+        parts.append(season)
+    if zone:
+        parts.append(zone)
+    if attrs.get("vacation"):
+        parts.append("VACATION")
+    return mode[:12], (" \u00b7 ".join(parts) if parts else None)
+
+
 def build_page_h1(
     store: HAStore,
     client_id: str,
@@ -1324,10 +1349,19 @@ def build_page_h1(
     page_i: int = 1,
     page_n: int = 1,
 ) -> tuple[str, list[dict]]:
-    """Build H1: House Status table page (48x27 grid, 1920x1080)."""
+    """Build H1: House Status table page (48x27 grid, 1920x1080).
+
+    Dec 22, 2026: the HVAC MODE tile used the legacy field names "label"/"val"
+    and had no frame, so the Pi client and browser viewer drew "--" with no
+    title. It now uses the current value schema ("title", "value", "frame").
+    Rooms without a target sensor (SE GUEST, SUNROOM) show "N/A" instead of
+    "--". The empty lower-right area now carries FURNACE / BLOWER / HOUSE AVG
+    / BASEMENT readouts so the page reads as a full house status.
+    """
     now = int(time.time())
     ctrl = store.get("sensor.hvac_controller")
-    ctrl_attrs = ctrl.attributes if ctrl else {}
+    ts = store.last_event_ts or now
+    stale_ha = not store.connected
     rows = []
     for name, temp_eid, tgt_eid in ROOM_SPECS:
         t = store.get_float(temp_eid)
@@ -1335,15 +1369,27 @@ def build_page_h1(
         delta = (t - tgt) if (t is not None and tgt is not None) else None
         sort_key = delta if delta is not None else 999.0
         c = _temp_color(t, tgt)
+        if tgt_eid:
+            tgt_cell = {"t": f"{tgt:.1f}F" if tgt is not None else "--", "c": "magenta" if tgt is not None else "gray"}
+            dlt_cell = {"t": f"{delta:+.1f}" if delta is not None else "--", "c": c}
+        else:
+            tgt_cell = {"t": "N/A", "c": "gray"}
+            dlt_cell = {"t": "N/A", "c": "gray"}
         rows.append((sort_key, {
             "cells": {
                 "room": {"t": name[:16], "c": "white"},
                 "now": {"t": f"{t:.1f}F" if t is not None else "--", "c": c},
-                "tgt": {"t": f"{tgt:.1f}F" if tgt is not None else "--", "c": "magenta" if tgt is not None else "gray"},
-                "delta": {"t": f"{delta:+.1f}" if delta is not None else "--", "c": c},
+                "tgt": tgt_cell,
+                "delta": dlt_cell,
             },
         }))
     rows.sort(key=lambda x: x[0])
+
+    mode_txt, mode_sub = _h1_mode_text(ctrl)
+    house_avg = store.get_float("sensor.hvac_house_temperature")
+    if house_avg is None:
+        house_avg = store.get_float("sensor.avg_home_temp")
+    bsmt = store.get_float("sensor.wn1820b_temperature_8")
 
     widgets: list[dict] = [
         {
@@ -1370,9 +1416,9 @@ def build_page_h1(
             ],
             "rows": [r for _, r in rows],
             "row_h": 46,
-            "ts": store.last_event_ts or now,
+            "ts": ts,
             "stale_after_s": 900,
-            "stale": not store.connected,
+            "stale": stale_ha,
         },
         _alarm_annunciator(store, "h1_alarm", [32, 3, 15, 4], now),
         _doors_annunciator(store, "h1_doors", [32, 8, 15, 4], now),
@@ -1380,26 +1426,40 @@ def build_page_h1(
             "id": "h1_mode",
             "type": "value",
             "rect": [32, 13, 15, 5],
-            "label": "HVAC MODE",
-            "val": str(ctrl_attrs.get("mode", "LIVE")).upper()[:10],
+            "frame": True,
+            "title": "HVAC MODE",
+            "value": mode_txt,
             "unit": "",
             "size": "value",
             "color": "cyan",
-            "ts": store.last_event_ts or now,
+            "ts": ts,
             "stale_after_s": 900,
-            "stale": not store.connected,
+            "stale": stale_ha or mode_txt == "--",
         },
+        _a1_status_annunciator("h1_furnace", [32, 18, 7, 3], "FURNACE",
+                              _a1_onoff(store, "binary_sensor.hvac_furnace_heating"),
+                              "HEATING", "OFF", "amber", ts),
+        _a1_status_annunciator("h1_blower", [40, 18, 7, 3], "BLOWER",
+                              _a1_onoff(store, "binary_sensor.hvac_blower_running"),
+                              "ON", "OFF", "green", ts),
+        _a1_reading("h1_house", [32, 21, 7, 3], "HOUSE AVG", house_avg, "°F", "white", ts, stale_ha),
+        _a1_reading("h1_bsmt", [40, 21, 7, 3], "BASEMENT", bsmt, "°F", "white", ts, stale_ha),
         {
             "id": "ftr",
             "type": "footer",
             "rect": [0, 25, 48, 2],
             "chips": _footer_chips(store, now, cameras, cal, trello),
-            "right": f"mfd v0.2 h1 · {_tz_short(tz_name)}",
+            "right": f"mfd h1 · {_tz_short(tz_name)}",
             "ts": now,
             "stale_after_s": 600,
             "stale": False,
         },
     ]
+    if mode_sub:
+        for w in widgets:
+            if w["id"] == "h1_mode":
+                w["sub"] = mode_sub
+                w["sub_color"] = "cyan"
     return "HOUSE STATUS", widgets
 
 

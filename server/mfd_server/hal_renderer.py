@@ -1326,9 +1326,148 @@ def _render_a1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
 
 
 # =========================================================================
+# h1: House Status (teal, same ground as d1 House Systems)
+# =========================================================================
+def _h1_f(s: str) -> str:
+    return str(s).replace("F", "", 1) if str(s).endswith("F") and str(s)[:-1].replace(".", "", 1).replace("-", "", 1).isdigit() else str(s)
+
+
+def _render_h1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "teal"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    hdr = Wd.get("hdr") or {}
+    out = hdr.get("outdoor") or {}
+    pg = hdr.get("page") or {"i": 1, "n": 1}
+    _header(
+        d, P,
+        "GAIA GARDENS  \u00b7  ENVIRONMENTAL CONTROL",
+        "HS 02", "HOUSE STATUS",
+        "OUT " + str(out.get("value", "--")).replace("\u00b0", " "),
+        _local_clock_str(tz_name),
+        left2="SRC " + str(out.get("src", "")),
+        right2=f"PAGE {int(pg.get('i', 1)):02d}/{int(pg.get('n', 1)):02d}",
+        reveals=reveals, blinks=blinks, seed=23,
+    )
+
+    # ---- Left: room table ---------------------------------------------------
+    tbl = Wd.get("rooms_tbl") or {}
+    x0, x1 = 70, 1180
+    top = 272
+    stext(d, (x0, top), "ZONE  TEMPERATURES  \u00b7  WORST DEFICIT FIRST", F(MONO, 22), dim, 3, "lm")
+    hline(d, x0, x1, top + 22, line, 2)
+    c_now, c_tgt, c_dlt = 800, 985, 1170
+    hy = top + 52
+    stext(d, (x0, hy), "ZONE", F(MONO, 20), dim, 2, "lm")
+    stext(d, (c_now, hy), "NOW", F(MONO, 20), dim, 2, "rm")
+    stext(d, (c_tgt, hy), "TARGET", F(MONO, 20), dim, 2, "rm")
+    stext(d, (c_dlt, hy), "DELTA", F(MONO, 20), dim, 2, "rm")
+    reveals.append(_rev(x0 - 4, top - 16, x1 - x0 + 10, 92, 350, 260, 1))
+
+    rows = tbl.get("rows") or []
+    y = top + 104
+    pitch = 66
+    for i, r in enumerate(rows[:9]):
+        cells = r.get("cells") or {}
+        room = str((cells.get("room") or {}).get("t", ""))
+        stext(d, (x0, y), f"{i + 1:02d}", F(MONO, 24), dim, 2, "lm")
+        stext(d, (x0 + 60, y), room, F(MONO, 32), ink, 2, "lm")
+        for key, cx, dflt in (("now", c_now, ink), ("tgt", c_tgt, "#f3c6ff"), ("delta", c_dlt, ink)):
+            cell = cells.get(key) or {}
+            t = _h1_f(str(cell.get("t", "--")))
+            cc = str(cell.get("c", ""))
+            if t in ("N/A", "--"):
+                col = dim
+            elif key == "tgt":
+                col = "#f3c6ff"
+            elif cc == "red":
+                col = "#ffb3b3"
+            elif cc == "amber":
+                col = "#ffe2a6"
+            elif cc == "gray":
+                col = dim
+            else:
+                col = dflt
+            stext(d, (cx, y), t, F(MONOB if key == "now" else MONO, 34), col, 2, "rm")
+        if i < len(rows) - 1:
+            d.line((x0, y + pitch / 2, x1, y + pitch / 2), fill=P["edge"], width=1)
+        reveals.append(_rev(x0 - 4, y - pitch / 2 + 2, x1 - x0 + 10, pitch - 4, 650 + i * 110, 200, 1))
+        y += pitch
+    hline(d, x0, x1, y - pitch / 2 + 4, line, 2)
+    stext(d, (x0, y - pitch / 2 + 30), "TEMPERATURES IN DEG F   \u00b7   N/A = NO TARGET SET", F(MONO, 17), dim, 2, "lm")
+    reveals.append(_rev(x0 - 4, y - pitch / 2 + 10, x1 - x0 + 10, 40, 650 + len(rows) * 110, 200, 1))
+
+    # ---- Right: security + HVAC status -------------------------------------
+    rx0, rx1 = 1250, 1850
+    stext(d, (rx0, top), "SECURITY  /  HVAC  STATUS", F(MONO, 22), dim, 3, "lm")
+    hline(d, rx0, rx1, top + 22, line, 2)
+    reveals.append(_rev(rx0 - 4, top - 16, rx1 - rx0 + 10, 44, 350, 260, 1))
+
+    def annun(wid: str, lab: str, bx0: float, bx1: float, by0: float, by1: float, t0: int, lab_size: int = 18, val_size: int = 30) -> None:
+        w = Wd.get(wid) or {}
+        on = w.get("state") == "on"
+        col = _a1_col(P, w.get("color"), dim) if on else dim
+        if on and str(w.get("color")) == "red":
+            col = "#ffb3b3"
+        d.rounded_rectangle((bx0, by0, bx1, by1), 8, outline=col if on else line, width=2)
+        stext(d, ((bx0 + bx1) / 2, by0 + (by1 - by0) * 0.30), str(w.get("text") or lab), F(ALDRICH, lab_size), dim, 3, "mm")
+        t2 = str(w.get("text2") or "--")
+        size = val_size if len(t2) <= 10 else max(18, val_size - 8)
+        stext(d, ((bx0 + bx1) / 2, by0 + (by1 - by0) * 0.68), t2, F(MONOB, size), col, 2, "mm")
+        reveals.append(_rev(bx0 - 2, by0 - 2, bx1 - bx0 + 4, by1 - by0 + 4, t0, 220, 1))
+
+    annun("h1_alarm", "ALARM", rx0, rx1, 326, 432, 700, 20, 36)
+    annun("h1_doors", "DOORS", rx0, rx1, 448, 554, 820, 20, 36)
+
+    # HVAC mode plate
+    mode = Wd.get("h1_mode") or {}
+    my0, my1 = 570, 722
+    d.rounded_rectangle((rx0, my0, rx1, my1), 8, outline=line, width=2)
+    stext(d, ((rx0 + rx1) / 2, my0 + 28), "HVAC MODE", F(ALDRICH, 20), dim, 4, "mm")
+    mv = str(mode.get("value", "--"))
+    mbox = plate_label(d, (rx0 + rx1) / 2, my0 + 80, mv, F(ALDRICH, 40), P["plate"], P["ptxt"], sp=8, padx=26, pady=6)
+    sub = str(mode.get("sub") or "")
+    if sub:
+        stext(d, ((rx0 + rx1) / 2, my1 - 24), sub.replace("\u00b7", " ").replace("  ", "   "), F(MONO, 22), ink, 3, "mm")
+    reveals.append(_rev(rx0 - 2, my0 - 2, rx1 - rx0 + 4, my1 - my0 + 4, 940, 260, 1))
+    blinks.append(_blk(mbox, 1200, 1400, 5200, 500, 25, 31))
+
+    gap = 16
+    half = (rx1 - rx0 - gap) / 2
+    annun("h1_furnace", "FURNACE", rx0, rx0 + half, 738, 838, 1060, 18, 30)
+    annun("h1_blower", "BLOWER", rx0 + half + gap, rx1, 738, 838, 1140, 18, 30)
+
+    for i, (wid, lab) in enumerate((("h1_house", "HOUSE AVG"), ("h1_bsmt", "BASEMENT"))):
+        bx0 = rx0 + i * (half + gap)
+        bx1 = bx0 + half
+        by0, by1 = 854, 968
+        w = Wd.get(wid) or {}
+        d.rounded_rectangle((bx0, by0, bx1, by1), 8, outline=line, width=2)
+        stext(d, ((bx0 + bx1) / 2, by0 + 28), lab, F(ALDRICH, 18), dim, 3, "mm")
+        v = str(w.get("value", "--"))
+        tw = d.textlength(v, font=F(MONOB, 40))
+        cxm = (bx0 + bx1) / 2
+        d.text((cxm - tw / 2 - 22, (by0 + by1) / 2 + 18), v, font=F(MONOB, 40), fill=ink if v != "--" else dim, anchor="lm")
+        stext(d, (cxm + tw / 2 - 14, (by0 + by1) / 2 + 10), "DEG F", F(ALDRICH, 15), dim, 2, "lm")
+        reveals.append(_rev(bx0 - 2, by0 - 2, half + 4, by1 - by0 + 4, 1220 + i * 80, 220, 1))
+
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (960, 1050), ft, F(MONO, 18), dim, 2, "mm")
+        reveals.append(_rev(400, 1032, 1120, 38, 2400, 300, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
 # Public entry point + cache
 # =========================================================================
-HAL_PAGES = {"d1", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1"}
+HAL_PAGES = {"d1", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1", "h1"}
 
 # Cache rendered fg zlib bytes by (client_id, page_id) -> (raw_sig, hal_widgets, zbytes)
 _fg_cache: dict[tuple[str, str], tuple[str, list[dict], bytes]] = {}
@@ -1384,6 +1523,8 @@ def render_hal_page(
         img, pal, reveals, blinks = _render_n1(widgets, tz_name)
     elif page_id == "a1":
         img, pal, reveals, blinks = _render_a1(widgets, tz_name)
+    elif page_id == "h1":
+        img, pal, reveals, blinks = _render_h1(widgets, tz_name)
     else:
         return widgets, None
 
@@ -1449,11 +1590,11 @@ def get_background_png(pal: str) -> bytes:
 
 def palette_for_page(page_id: str) -> str:
     return {"d1": "teal", "g1": "blue", "g2": "blue", "g3": "royal", "t1": "mauve",
-            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red", "a1": "blue"}.get(page_id, "teal")
+            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red", "a1": "blue", "h1": "teal"}.get(page_id, "teal")
 
 
 def _fallback_page(page_id: str, client_id: str, tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
-    """HAL-styled placeholder for views that have no HAL 9000 rendering (h1, ...)."""
+    """HAL-styled placeholder for views that have no HAL 9000 rendering."""
     pal = "blue"
     P = PAL[pal]
     img = get_background_img(pal).copy()
@@ -1498,6 +1639,8 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
         img, pal, reveals, blinks = _render_n1(widgets, tz_name)
     elif page_id == "a1":
         img, pal, reveals, blinks = _render_a1(widgets, tz_name)
+    elif page_id == "h1":
+        img, pal, reveals, blinks = _render_h1(widgets, tz_name)
     else:
         img, pal, reveals, blinks = _fallback_page(page_id, client_id, tz_name)
 
