@@ -56,7 +56,10 @@ HIDDEN_KEEP_S = 30 * 86400      # forget records whose condition cleared this lo
 EPISODE_DRIFT_S = 2.0           # ignore sub-2 s last_changed drift (HA restart)
 TRACK_TICK_S = 5.0
 
-DETECTION_WINDOW_S = 2 * 3600   # camera detections stay listed this long after the latest one
+DETECTION_WINDOW_S = 10 * 60    # camera detections stay listed this long after the latest one
+                                # (Dec 22, 2026, Justin: was 2 h; camera detections clear after 10 min)
+DOOR_CHANGE_WINDOW_S = 10 * 60  # DOOR UNLOCKED rows clear this long after the lock changed to unlocked
+                                # (Dec 22, 2026, Justin: door unlock/lock changes clear after 10 min)
 GROUP_GAP_S = 120
 
 PM25_CAUTION = 50.0
@@ -733,9 +736,21 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
     if alarm and alarm.state.lower() in ("unavailable",):
         items.append(Item("alarm_unavailable", 2, "ALARM PANEL UNAVAILABLE", "HOME",
                           _age(alarm.last_changed_ts or now, now), alarm.last_changed_ts or now, "ha"))
+    # Door locks (Dec 22, 2026, Justin: door unlock/lock changes clear after 10 min).
+    # N1 has no separate "locked" event row; the only lock notification is the level 2
+    # "DOOR UNLOCKED" row, which marks the change to unlocked. It used to stay listed for
+    # as long as the lock stayed unlocked (indefinitely). Now it is listed only while the
+    # lock is unlocked AND that change happened less than DOOR_CHANGE_WINDOW_S (10 min)
+    # ago, so a door that stays unlocked stops being a nuisance alarm after 10 minutes.
+    # Locking clears it immediately (as before). A later unlock is a new change
+    # (new last_changed, new episode) and is listed again for 10 minutes.
+    # If HA gives no change time, the row is kept (cannot tell its age).
     for eid, name in LOCKS:
         st = _state(store, eid)
         if st and st.state.lower() in ("unlocked", "open", "unlocking"):
+            changed = st.last_changed_ts
+            if changed and now - changed >= DOOR_CHANGE_WINDOW_S:
+                continue
             items.append(Item(f"unlocked:{eid}", 2, f"DOOR UNLOCKED: {name}", "HOME",
                               _age(st.last_changed_ts or now, now), st.last_changed_ts or now, "ha",
                               episode=str(st.last_changed_ts)))
