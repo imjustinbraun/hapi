@@ -2,8 +2,8 @@
 # HAL 9000 screensaver installer for macOS (Apple Silicon or Intel).
 #
 # Builds HAL9000.saver from the included Swift source with the Xcode Command Line
-# Tools, signs it ad hoc, installs it to ~/Library/Screen Savers, stores the Mac
-# setup and display server address, and restarts the screen saver host so it shows
+# Tools, writes the Mac setup and display server address into the bundle,
+# signs it ad hoc, installs it to ~/Library/Screen Savers, and restarts the screen saver host so it shows
 # up in System Settings > Screen Saver.
 #
 # Usage:
@@ -23,7 +23,7 @@ while [ $# -gt 0 ]; do
     --office) SETUP="office" ;;
     --downstairs) SETUP="downstairs" ;;
     --server) SERVER="$2"; shift ;;
-    --server=*) SERVER="${1#--server=}"; shift ;;
+    --server=*) SERVER="${1#--server=}" ;;
     --uninstall) UNINSTALL=1 ;;
     -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -52,7 +52,7 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 
 case "$SERVER" in
-  __MFD_SERVER_URL__|"")
+  "__MFD_""SERVER_URL__"|"")
     echo "Display server address is not set. Re-run with:  --server http://HOST:8765" >&2
     exit 2
     ;;
@@ -98,9 +98,23 @@ echo "Building HAL9000.saver for $ARCH ..."
 xcrun swiftc -O -swift-version 5 -module-name HAL9000 \
   -target "${ARCH}-apple-macos12.0" \
   -emit-library -Xlinker -bundle \
-  -framework ScreenSaver -framework WebKit -framework AppKit \
+  -framework ScreenSaver -framework AppKit -framework CoreGraphics -framework ImageIO \
   -o "$APP/Contents/MacOS/HAL9000" \
   "$SRC/HAL9000View.swift"
+
+# Bake this Mac's setup and the display server address into the bundle itself.
+# The sandboxed screen saver host on recent macOS does not see defaults written by
+# "defaults write" from Terminal, but it always reads its own Info.plist.
+# Options in System Settings can still override these through ScreenSaverDefaults.
+PB=/usr/libexec/PlistBuddy
+set_plist() {
+  "$PB" -c "Set :$1 \"$2\"" "$APP/Contents/Info.plist" >/dev/null 2>&1 || \
+    "$PB" -c "Add :$1 string \"$2\"" "$APP/Contents/Info.plist" >/dev/null
+}
+set_plist HAL9000DefaultSetup "$SETUP"
+set_plist HAL9000DefaultServer "$SERVER"
+"$PB" -c "Set :CFBundleShortVersionString 1.1" "$APP/Contents/Info.plist" >/dev/null 2>&1 || true
+xattr -cr "$APP" >/dev/null 2>&1 || true
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
 xattr -dr com.apple.quarantine "$APP" >/dev/null 2>&1 || true
@@ -109,16 +123,20 @@ mkdir -p "$HOME/Library/Screen Savers"
 rm -rf "$DEST"
 cp -R "$APP" "$DEST"
 
-defaults write "$DOMAIN" setup -string "$SETUP"
-defaults write "$DOMAIN" serverURL -string "$SERVER"
+# Best effort only; the authoritative defaults are in the bundle's Info.plist.
+defaults write "$DOMAIN" setup -string "$SETUP" >/dev/null 2>&1 || true
+defaults write "$DOMAIN" serverURL -string "$SERVER" >/dev/null 2>&1 || true
+BAKED_SETUP="$("$PB" -c "Print :HAL9000DefaultSetup" "$DEST/Contents/Info.plist" 2>/dev/null || echo "?")"
+BAKED_SERVER="$("$PB" -c "Print :HAL9000DefaultServer" "$DEST/Contents/Info.plist" 2>/dev/null || echo "?")"
 refresh_hosts
 rm -rf "$BUILD"
 
 echo
 echo "Installed: $DEST"
-echo "Setup: $SETUP    Display server: $SERVER"
+echo "Setup: $BAKED_SETUP    Display server: $BAKED_SERVER    (built into the screensaver)"
 echo
 echo "Next: open System Settings > Screen Saver (or Wallpaper > Screen Saver),"
-echo "choose \"HAL 9000\", and click Options to check the setup or server address."
+echo "choose \"HAL 9000\". The setup and server address above are already built in."
+echo "Options is only needed if you want to change them."
 echo "Each display picks its carousel automatically: ultrawide = two bays side by side,"
 echo "left/right external displays = Left/Right carousels, laptop display = Laptop carousel."

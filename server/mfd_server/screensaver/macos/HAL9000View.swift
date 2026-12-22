@@ -1,38 +1,78 @@
 import ScreenSaver
-import WebKit
 import AppKit
+import CoreGraphics
+import ImageIO
+import Foundation
 
-// HAL 9000 screensaver for macOS.
+// HAL 9000 screensaver for macOS - native Core Graphics renderer.
+//
+// Draws with Core Graphics straight into the ScreenSaverView and loads JSON / PNG
+// data from the display server with URLSession. No WebKit / WKWebView: inside the
+// sandboxed legacyScreenSaver host on recent macOS, WKWebView's out-of-process GPU
+// surface is not composited and the screen stays black.
 //
 // One HAL9000View is created per display. It works out which carousel that display
-// should play and loads the screensaver web app from the display server:
-//   * ultrawide (aspect >= 2.6, e.g. 7680x2160)      -> bay=dual  (two side-by-side bays)
-//   * built-in MacBook display                        -> bay=laptop
-//   * external displays, sorted left to right         -> bay=left for the leftmost,
-//                                                        bay=right for the others
-// Options (System Settings > Screen Saver > Options) pick the Mac setup
-// (Office / Downstairs) and the display server address.
+// should play:
+//   * ultrawide (aspect >= 2.6, e.g. 7680x2160)      -> left + right bays side by side
+//   * built-in MacBook display                        -> laptop
+//   * external displays, sorted left to right         -> left for the leftmost, right for the others
+//   * System Settings preview thumbnail               -> left (dual if the preview is ultrawide)
+//
+// Defaults: the installer writes HAL9000DefaultSetup / HAL9000DefaultServer into the
+// bundle's Info.plist. Options (System Settings > Screen Saver > Options) can override
+// them through ScreenSaverDefaults (keys setup.v2 / serverURL.v2; the v1 keys written by
+// the old installer / an accidental Options "OK" on the fallback values are ignored).
+//
+// The animation is a port of the web app / Pi client HAL compositor: background,
+// reveal rectangles (instant / left-to-right / top-to-bottom), and randomized
+// annunciator plate flicker. All page coordinates are 1920x1080 pixels, top-left origin.
 
 private let kModuleName = "com.gaiagardens.screensaver.hal9000"
-private let kSetupKey = "setup"
-private let kServerKey = "serverURL"
-private let kDefaultServer = "http://mfd-server.local:8765"
-private let kScheme = "hal9000"
+private let kSetupKey = "setup.v2"
+private let kServerKey = "serverURL.v2"
+private let kBundleSetupKey = "HAL9000DefaultSetup"
+private let kBundleServerKey = "HAL9000DefaultServer"
+private let kFallbackServer = "http://mfd-server.local:8765"
+
+private let kLogicalW: CGFloat = 1920
+private let kLogicalH: CGFloat = 1080
+private let kCutSeconds: Double = 0.22          // brief clear to background between pages
+private let kConfigRefresh: Double = 30         // re-read carousels from the configurator
+private let kDataRefresh: Double = 30           // re-read the current page's data
+private let kRightBayPhase: Double = 4.0        // right bay starts later so bays don't print in lockstep
+private let kDividerWidth: CGFloat = 2
+
+// MARK: - Settings
 
 private func saverDefaults() -> ScreenSaverDefaults? {
     return ScreenSaverDefaults(forModuleWithName: kModuleName)
 }
 
+private func bundleString(_ key: String) -> String? {
+    guard let v = Bundle(for: HAL9000View.self).object(forInfoDictionaryKey: key) as? String else { return nil }
+    let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.isEmpty ? nil : t
+}
+
+private func normalizeServer(_ raw: String) -> String {
+    var v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while v.hasSuffix("/") { v.removeLast() }
+    if v.isEmpty { return v }
+    let lower = v.lowercased()
+    if !lower.hasPrefix("http://") && !lower.hasPrefix("https://") { v = "http://" + v }
+    return v
+}
+
 private func currentSetup() -> String {
-    let v = saverDefaults()?.string(forKey: kSetupKey) ?? "office"
-    return v == "downstairs" ? "downstairs" : "office"
+    var v = saverDefaults()?.string(forKey: kSetupKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if v.isEmpty { v = bundleString(kBundleSetupKey) ?? "office" }
+    return v.lowercased() == "downstairs" ? "downstairs" : "office"
 }
 
 private func currentServer() -> String {
-    var v = (saverDefaults()?.string(forKey: kServerKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    if v.isEmpty { v = kDefaultServer }
-    while v.hasSuffix("/") { v.removeLast() }
-    if !v.lowercased().hasPrefix("http://") && !v.lowercased().hasPrefix("https://") { v = "http://" + v }
+    var v = normalizeServer(saverDefaults()?.string(forKey: kServerKey) ?? "")
+    if v.isEmpty { v = normalizeServer(bundleString(kBundleServerKey) ?? "") }
+    if v.isEmpty { v = kFallbackServer }
     return v
 }
 
@@ -41,119 +81,286 @@ private func displayID(of screen: NSScreen) -> CGDirectDisplayID? {
     return CGDirectDisplayID(n.uint32Value)
 }
 
-/// Serves the bundled web app from a private scheme and proxies every other request
-/// (/hal/screensaver/...) to the plain-HTTP display server with URLSession, so the
-/// web view never makes a plain-HTTP request itself and everything is same-origin
-/// (IndexedDB offline cache works).
-final class BundleSchemeHandler: NSObject, WKURLSchemeHandler, URLSessionDataDelegate {
-    private let lock = NSLock()
-    private var live = Set<ObjectIdentifier>()
-    private var tasks: [Int: WKURLSchemeTask] = [:]
-    private lazy var session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.requestCachePolicy = .reloadIgnoringLocalCacheData
-        c.timeoutIntervalForRequest = 30
-        return URLSession(configuration: c, delegate: self, delegateQueue: nil)
-    }()
+private func nowSeconds() -> Double {
+    return ProcessInfo.processInfo.systemUptime
+}
 
-    private func isLive(_ t: WKURLSchemeTask) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return live.contains(ObjectIdentifier(t as AnyObject))
-    }
+// MARK: - Server JSON (every field optional so schema additions never break decoding)
 
-    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-        guard let url = task.request.url else { return }
-        lock.lock(); live.insert(ObjectIdentifier(task as AnyObject)); lock.unlock()
-        let path = url.path
-        if path.isEmpty || path == "/" || path == "/screensaver.html" {
-            guard let res = Bundle(for: HAL9000View.self).url(forResource: "screensaver.html", withExtension: nil),
-                  let data = try? Data(contentsOf: res) else {
-                fail(task, 404)
-                return
-            }
-            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-                                       headerFields: ["Content-Type": "text/html; charset=utf-8",
-                                                      "Cache-Control": "no-store"])!
-            if isLive(task) {
-                task.didReceive(resp)
-                task.didReceive(data)
-                task.didFinish()
-            }
-            return
+private struct RevealSpec: Decodable {
+    var x: Double?
+    var y: Double?
+    var w: Double?
+    var h: Double?
+    var t0: Double?
+    var dur: Double?
+    var dir: Int?
+}
+
+private struct BlinkSpec: Decodable {
+    var x: Double?
+    var y: Double?
+    var w: Double?
+    var h: Double?
+    var t0: Double?
+    var burst: Double?
+    var period: Double?
+    var idle_burst: Double?
+    var dim: Double?
+    var seed: Double?
+}
+
+private struct PageMeta: Decodable {
+    var page_id: String?
+    var palette: String?
+    var hash: String?
+    var w: Double?
+    var h: Double?
+    var reveals: [RevealSpec]?
+    var blinks: [BlinkSpec]?
+    var fg_url: String?
+    var bg_url: String?
+}
+
+private struct RotationEntry: Decodable {
+    var id: String?
+    var dwell_s: Double?
+}
+
+private struct CarouselConfig: Decodable {
+    var id: String?
+    var name: String?
+    var rotation: [RotationEntry]?
+}
+
+private struct SetupConfig: Decodable {
+    var setup: String?
+    var bays: [String: CarouselConfig]?
+}
+
+// MARK: - Disk cache (sandbox caches folder)
+
+private final class DiskCache {
+    let dir: URL?
+
+    init() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+        if let b = base {
+            let d = b.appendingPathComponent("HAL9000Screensaver", isDirectory: true)
+            try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+            dir = d
+        } else {
+            dir = nil
         }
-        guard path.hasPrefix("/hal/screensaver/"),
-              var comps = URLComponents(string: currentServer() + path) else {
-            fail(task, 404)
-            return
-        }
-        comps.percentEncodedQuery = URLComponents(url: url, resolvingAgainstBaseURL: false)?.percentEncodedQuery
-        guard let target = comps.url else { fail(task, 400); return }
-        var req = URLRequest(url: target)
-        req.httpMethod = "GET"
-        if let inm = task.request.value(forHTTPHeaderField: "If-None-Match") {
-            req.setValue(inm, forHTTPHeaderField: "If-None-Match")
-        }
-        let dt = session.dataTask(with: req)
-        lock.lock(); tasks[dt.taskIdentifier] = task; lock.unlock()
-        dt.resume()
     }
 
-    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {
-        lock.lock()
-        live.remove(ObjectIdentifier(task as AnyObject))
-        let ids = tasks.filter { $0.value === task }.map { $0.key }
-        for i in ids { tasks.removeValue(forKey: i) }
-        lock.unlock()
-        session.getAllTasks { all in
-            for t in all where ids.contains(t.taskIdentifier) { t.cancel() }
-        }
+    private func fileURL(_ key: String) -> URL? {
+        guard let d = dir else { return nil }
+        let safe = String(key.map { c -> Character in
+            if c.isLetter || c.isNumber || c == "-" || c == "." { return c }
+            return "_"
+        })
+        return d.appendingPathComponent(safe)
     }
 
-    private func fail(_ task: WKURLSchemeTask, _ code: Int) {
-        if isLive(task) {
-            task.didFailWithError(NSError(domain: "HAL9000", code: code, userInfo: nil))
-        }
+    func read(_ key: String) -> Data? {
+        guard let u = fileURL(key) else { return nil }
+        return try? Data(contentsOf: u)
     }
 
-    private func schemeTask(for t: URLSessionTask) -> WKURLSchemeTask? {
-        lock.lock(); defer { lock.unlock() }
-        return tasks[t.taskIdentifier]
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        if let st = schemeTask(for: dataTask), isLive(st), let http = response as? HTTPURLResponse,
-           let url = st.request.url {
-            var headers: [String: String] = [:]
-            for (k, v) in http.allHeaderFields {
-                if let ks = k as? String, let vs = v as? String { headers[ks] = vs }
-            }
-            headers.removeValue(forKey: "Content-Encoding")
-            headers.removeValue(forKey: "Content-Length")
-            if let r = HTTPURLResponse(url: url, statusCode: http.statusCode, httpVersion: "HTTP/1.1", headerFields: headers) {
-                st.didReceive(r)
-            }
-        }
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if let st = schemeTask(for: dataTask), isLive(st) { st.didReceive(data) }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        lock.lock()
-        let st = tasks.removeValue(forKey: task.taskIdentifier)
-        lock.unlock()
-        guard let st = st, isLive(st) else { return }
-        if let e = error { st.didFailWithError(e) } else { st.didFinish() }
+    func write(_ key: String, _ data: Data) {
+        guard let u = fileURL(key) else { return }
+        try? data.write(to: u, options: .atomic)
     }
 }
 
+// MARK: - Loaded page
+
+private final class LoadedPage {
+    let clientId: String
+    let pageId: String
+    let meta: PageMeta
+    let fg: CGImage
+    let bg: CGImage
+    let fromCache: Bool
+
+    init(clientId: String, pageId: String, meta: PageMeta, fg: CGImage, bg: CGImage, fromCache: Bool) {
+        self.clientId = clientId
+        self.pageId = pageId
+        self.meta = meta
+        self.fg = fg
+        self.bg = bg
+        self.fromCache = fromCache
+    }
+
+    var hash: String { return meta.hash ?? "" }
+}
+
+private func decodePNG(_ data: Data) -> CGImage? {
+    guard data.count > 8,
+          let src = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceGetCount(src) > 0 else { return nil }
+    let opts: [CFString: Any] = [kCGImageSourceShouldCache: true]
+    return CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary)
+}
+
+// MARK: - One carousel bay
+
+private final class Bay {
+    let name: String
+    let phase: Double
+    var clientId: String = ""
+    var rotation: [RotationEntry] = []
+    var rotSig: String = ""
+    var idx: Int = 0
+    var page: LoadedPage?
+    var pageStart: Double = 0
+    var pageDwell: Double = 30
+    var clearUntil: Double = 0
+    var loading = false
+    var started = false
+    var firstAt: Double? = nil
+    var lastDataRefresh: Double = 0
+    var lastFailAt: Double = -1000
+
+    init(name: String, phase: Double) {
+        self.name = name
+        self.phase = phase
+    }
+}
+
+// MARK: - Network + cache store (shared by all views in the process)
+
+private final class PageStore {
+    static let shared = PageStore()
+
+    private let cache = DiskCache()
+    private let session: URLSession
+    private let lock = NSLock()
+    private var images: [String: CGImage] = [:]
+    private var imageOrder: [String] = []
+    private var inflight: [String: [(CGImage?, Bool) -> Void]] = [:]
+    private(set) var online = true
+    private(set) var lastError: String = ""
+    private(set) var lastErrorURL: String = ""
+
+    private init() {
+        let c = URLSessionConfiguration.ephemeral
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.timeoutIntervalForRequest = 10
+        c.timeoutIntervalForResource = 30
+        c.urlCache = nil
+        session = URLSession(configuration: c)
+    }
+
+    /// GET server+path. Completion runs on the main queue with (data, errorText).
+    func fetch(_ server: String, _ path: String, completion: @escaping (Data?, String?) -> Void) {
+        guard let url = URL(string: server + path) else {
+            DispatchQueue.main.async { completion(nil, "bad URL") }
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let task = session.dataTask(with: req) { [weak self] data, resp, err in
+            var out: Data? = nil
+            var problem: String? = nil
+            if let e = err {
+                problem = e.localizedDescription
+            } else if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+                problem = "HTTP \(http.statusCode)"
+            } else if let d = data, !d.isEmpty {
+                out = d
+            } else {
+                problem = "empty response"
+            }
+            DispatchQueue.main.async {
+                if let s = self {
+                    if out != nil {
+                        s.online = true
+                    } else {
+                        s.online = false
+                        s.lastError = problem ?? "unknown error"
+                        s.lastErrorURL = url.absoluteString
+                    }
+                }
+                completion(out, problem)
+            }
+        }
+        task.resume()
+    }
+
+    func cachedData(_ key: String) -> Data? { return cache.read(key) }
+    func storeData(_ key: String, _ data: Data) { cache.write(key, data) }
+
+    /// Image by cache key: memory, then network (stored to disk), then disk.
+    /// Completion on main: (image, cameFromCache).
+    func image(server: String, path: String, key: String, completion: @escaping (CGImage?, Bool) -> Void) {
+        lock.lock()
+        if let img = images[key] {
+            lock.unlock()
+            completion(img, false)
+            return
+        }
+        if inflight[key] != nil {
+            inflight[key]?.append(completion)
+            lock.unlock()
+            return
+        }
+        inflight[key] = []
+        lock.unlock()
+
+        fetch(server, path) { [weak self] data, _ in
+            guard let s = self else { completion(nil, false); return }
+            var img: CGImage? = nil
+            var fromCache = false
+            if let d = data, let decoded = decodePNG(d) {
+                img = decoded
+                s.storeData(key, d)
+            } else if let d = s.cachedData(key), let decoded = decodePNG(d) {
+                img = decoded
+                fromCache = true
+            }
+            if let i = img { s.remember(key, i) }
+            s.lock.lock()
+            let waiters = s.inflight.removeValue(forKey: key) ?? []
+            s.lock.unlock()
+            completion(img, fromCache)
+            for w in waiters { w(img, fromCache) }
+        }
+    }
+
+    private func remember(_ key: String, _ img: CGImage) {
+        lock.lock()
+        defer { lock.unlock() }
+        if images[key] == nil { imageOrder.append(key) }
+        images[key] = img
+        while imageOrder.count > 24 {
+            let old = imageOrder.removeFirst()
+            images.removeValue(forKey: old)
+        }
+    }
+
+}
+
+// MARK: - View
+
 @objc(HAL9000View)
 final class HAL9000View: ScreenSaverView {
-    private var webView: WKWebView?
-    private var loadedKey: String = ""
+    private var bays: [Bay] = []
+    private var baySig = ""
+    private var config: SetupConfig?
+    private var configSetup = ""
+    private var configServer = ""
+    private var lastConfigFetch: Double = -1000
+    private var configLoading = false
+    private var startedAt: Double = 0
+    private var running = false
+    private var usedCache = false
+    private var generation = 0
+    private var prefetchSig = ""
+    private var redrawScheduled = false
+
     private var configSheet: NSWindow?
     private var setupPopup: NSPopUpButton?
     private var serverField: NSTextField?
@@ -169,18 +376,30 @@ final class HAL9000View: ScreenSaverView {
     }
 
     private func commonInit() {
-        animationTimeInterval = 1.0
-        wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
+        animationTimeInterval = 1.0 / 30.0
+        startedAt = nowSeconds()
     }
+
+    // Non-flipped (bottom-left origin). Page coordinates are converted explicitly
+    // in destRect(...), so nothing depends on a flipped context.
 
     // MARK: display detection
 
-    private func bayName() -> String {
-        let size = bounds.size
-        if size.height > 0 && size.width / size.height >= 2.6 { return "dual" }
-        guard let screen = window?.screen, let did = displayID(of: screen) else { return "auto" }
-        if CGDisplayIsBuiltin(did) != 0 { return "laptop" }
+    private func isUltrawide() -> Bool {
+        let s = bounds.size
+        return s.height > 0 && s.width / s.height >= 2.6
+    }
+
+    private func bayNames() -> [String] {
+        if isUltrawide() { return ["left", "right"] }
+        if isPreview { return ["left"] }
+        guard let screen = window?.screen, let did = displayID(of: screen) else {
+            // No screen yet: 16:10 laptop panels are ~1.6, external 4K panels ~1.78.
+            let s = bounds.size
+            if s.height > 0 && s.width / s.height < 1.68 { return ["laptop"] }
+            return ["left"]
+        }
+        if CGDisplayIsBuiltin(did) != 0 { return ["laptop"] }
         let externals = NSScreen.screens
             .filter { s in
                 guard let d = displayID(of: s) else { return false }
@@ -188,88 +407,459 @@ final class HAL9000View: ScreenSaverView {
             }
             .sorted { $0.frame.origin.x < $1.frame.origin.x }
         if externals.count >= 2, let idx = externals.firstIndex(of: screen) {
-            return idx == 0 ? "left" : "right"
+            return idx == 0 ? ["left"] : ["right"]
         }
-        return "left"
+        return ["left"]
     }
 
-    private func appURL() -> URL? {
-        var c = URLComponents()
-        c.scheme = kScheme
-        c.host = "app"
-        c.path = "/screensaver.html"
-        c.queryItems = [
-            URLQueryItem(name: "setup", value: currentSetup()),
-            URLQueryItem(name: "bay", value: bayName()),
-            URLQueryItem(name: "server", value: currentServer()),
-        ]
-        return c.url
+    private func layoutBays() {
+        let names = bayNames()
+        let sig = names.joined(separator: ",")
+        if sig == baySig && !bays.isEmpty { return }
+        baySig = sig
+        bays = names.map { Bay(name: $0, phase: (names.count == 2 && $0 == "right") ? kRightBayPhase : 0) }
+        applyConfig()
     }
 
-    private func loadIfNeeded(force: Bool = false) {
-        guard let url = appURL() else { return }
-        let key = url.absoluteString
-        if webView == nil {
-            let cfg = WKWebViewConfiguration()
-            cfg.setURLSchemeHandler(BundleSchemeHandler(), forURLScheme: kScheme)
-            cfg.mediaTypesRequiringUserActionForPlayback = []
-            cfg.suppressesIncrementalRendering = false
-            let wv = WKWebView(frame: bounds, configuration: cfg)
-            wv.autoresizingMask = [.width, .height]
-            if #available(macOS 12.0, *) { wv.underPageBackgroundColor = .black }
-            addSubview(wv)
-            webView = wv
+    private func bayRects() -> [NSRect] {
+        if bays.count == 2 {
+            let half = ((bounds.width - kDividerWidth) / 2).rounded(.down)
+            return [NSRect(x: bounds.minX, y: bounds.minY, width: half, height: bounds.height),
+                    NSRect(x: bounds.minX + half + kDividerWidth, y: bounds.minY,
+                           width: bounds.width - half - kDividerWidth, height: bounds.height)]
         }
-        webView?.frame = bounds
-        if force || key != loadedKey {
-            loadedKey = key
-            webView?.load(URLRequest(url: url))
-        }
+        return [bounds]
     }
+
+    // MARK: lifecycle
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { loadIfNeeded() }
-    }
-
-    override func setFrameSize(_ newSize: NSSize) {
-        super.setFrameSize(newSize)
-        webView?.frame = bounds
-        if window != nil { loadIfNeeded() }
+        if window != nil { layoutBays() }
     }
 
     override func startAnimation() {
         super.startAnimation()
-        loadIfNeeded()
+        running = true
+        startedAt = nowSeconds()
+        layoutBays()
+        refreshConfigIfNeeded(force: true)
+        needsDisplay = true
     }
 
     override func stopAnimation() {
+        running = false
+        generation += 1
         super.stopAnimation()
-        tearDownWebView()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil { tearDownWebView() }
+        if newWindow == nil {
+            running = false
+            generation += 1
+        }
         super.viewWillMove(toWindow: newWindow)
     }
 
-    private func tearDownWebView() {
-        guard let wv = webView else { return }
-        wv.stopLoading()
-        wv.loadHTMLString("<html><body style='background:#000'></body></html>", baseURL: nil)
-        wv.removeFromSuperview()
-        webView = nil
-        loadedKey = ""
+    override func animateOneFrame() {
+        let now = nowSeconds()
+        layoutBays()
+        refreshConfigIfNeeded(force: false)
+        for b in bays { step(b, now: now) }
+        needsDisplay = true
     }
+
+    // MARK: configuration
+
+    private func refreshConfigIfNeeded(force: Bool) {
+        let setup = currentSetup()
+        let server = currentServer()
+        let now = nowSeconds()
+        if setup != configSetup || server != configServer {
+            configSetup = setup
+            configServer = server
+            config = nil
+            loadCachedConfig()
+            lastConfigFetch = -1000
+        }
+        if configLoading { return }
+        if !force && now - lastConfigFetch < kConfigRefresh { return }
+        lastConfigFetch = now
+        configLoading = true
+        let gen = generation
+        PageStore.shared.fetch(server, "/hal/screensaver/config/" + setup) { [weak self] data, _ in
+            guard let self = self else { return }
+            self.configLoading = false
+            guard gen == self.generation else { return }
+            if let d = data, let c = try? JSONDecoder().decode(SetupConfig.self, from: d), c.bays != nil {
+                self.config = c
+                PageStore.shared.storeData("config-" + setup + ".json", d)
+                self.applyConfig()
+                self.prefetchAll()
+            } else if self.config == nil {
+                self.loadCachedConfig()
+            }
+        }
+    }
+
+    private func loadCachedConfig() {
+        guard config == nil,
+              let d = PageStore.shared.cachedData("config-" + currentSetup() + ".json"),
+              let c = try? JSONDecoder().decode(SetupConfig.self, from: d) else { return }
+        config = c
+        usedCache = true
+        applyConfig()
+    }
+
+    private func applyConfig() {
+        guard let c = config, let all = c.bays else { return }
+        for b in bays {
+            guard let cc = all[b.name] ?? all["left"], let cid = cc.id else { continue }
+            let rot = (cc.rotation ?? []).filter { ($0.id ?? "").isEmpty == false }
+            let sig = cid + "|" + rot.map { ($0.id ?? "") + ":" + String($0.dwell_s ?? 0) }.joined(separator: ",")
+            if sig == b.rotSig { continue }
+            let first = b.rotSig.isEmpty
+            b.rotSig = sig
+            b.clientId = cid
+            b.rotation = rot
+            if b.idx >= rot.count { b.idx = 0 }
+            if !first {
+                let t = nowSeconds()
+                b.clearUntil = t + kCutSeconds
+                b.pageStart = b.clearUntil
+            }
+        }
+    }
+
+    /// Warm the disk cache with every page of this setup so the Mac keeps playing offline.
+    private func prefetchAll() {
+        guard let c = config, let all = c.bays, PageStore.shared.online else { return }
+        var want: [(String, String)] = []
+        for cc in all.values {
+            guard let cid = cc.id else { continue }
+            for r in cc.rotation ?? [] {
+                if let p = r.id, !p.isEmpty { want.append((cid, p)) }
+            }
+        }
+        let sig = want.map { $0.0 + "/" + $0.1 }.joined(separator: ",")
+        if sig == prefetchSig { return }
+        prefetchSig = sig
+        for (cid, pid) in want {
+            loadPage(cid, pid, fresh: false) { _ in }
+        }
+    }
+
+    // MARK: pages
+
+    private func metaPath(_ cid: String, _ pid: String) -> String {
+        let c = cid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cid
+        let p = pid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pid
+        return "/hal/screensaver/page/" + c + "/" + p + ".json"
+    }
+
+    /// Loads metadata + foreground + background. fresh = true bypasses nothing on the
+    /// server but always asks the network for current metadata.
+    private func loadPage(_ cid: String, _ pid: String, fresh: Bool, completion: @escaping (LoadedPage?) -> Void) {
+        let server = currentServer()
+        let store = PageStore.shared
+        let metaKey = "meta-" + cid + "-" + pid + ".json"
+        store.fetch(server, metaPath(cid, pid)) { data, _ in
+            var metaData = data
+            var metaCached = false
+            if let d = data, (try? JSONDecoder().decode(PageMeta.self, from: d)) != nil {
+                store.storeData(metaKey, d)
+            } else {
+                metaData = store.cachedData(metaKey)
+                metaCached = true
+            }
+            guard let md = metaData, let meta = try? JSONDecoder().decode(PageMeta.self, from: md) else {
+                completion(nil)
+                return
+            }
+            let hash = meta.hash ?? "nohash"
+            let palette = meta.palette ?? "teal"
+            let fgPath = meta.fg_url ?? ("/hal/screensaver/fg/" + cid + "/" + pid + ".png")
+            let bgPath = meta.bg_url ?? ("/hal/screensaver/bg/" + palette + ".png")
+            store.image(server: server, path: fgPath, key: "fg-" + cid + "-" + pid + "-" + hash + ".png") { fg, fgCached in
+                guard let fgImg = fg else { completion(nil); return }
+                store.image(server: server, path: bgPath, key: "bg-" + palette + ".png") { bg, bgCached in
+                    guard let bgImg = bg else { completion(nil); return }
+                    completion(LoadedPage(clientId: cid, pageId: pid, meta: meta, fg: fgImg, bg: bgImg,
+                                          fromCache: metaCached || fgCached || bgCached))
+                }
+            }
+        }
+    }
+
+    private func advance(_ b: Bay, now: Double) {
+        if b.loading || b.rotation.isEmpty || b.clientId.isEmpty { return }
+        b.loading = true
+        tryAdvance(b, startIdx: b.idx, k: 0, clientId: b.clientId, generation: generation)
+    }
+
+    /// Tries carousel entries in order starting at startIdx until one loads.
+    private func tryAdvance(_ b: Bay, startIdx: Int, k: Int, clientId cid: String, generation gen: Int) {
+        let n = b.rotation.count
+        if k >= n || n == 0 {
+            b.loading = false
+            b.lastFailAt = nowSeconds()
+            return
+        }
+        let i = (startIdx + k) % n
+        let entry = b.rotation[i]
+        guard let pid = entry.id, !pid.isEmpty else {
+            tryAdvance(b, startIdx: startIdx, k: k + 1, clientId: cid, generation: gen)
+            return
+        }
+        loadPage(cid, pid, fresh: true) { [weak self] page in
+            guard let self = self, gen == self.generation else { b.loading = false; return }
+            guard let p = page else {
+                self.tryAdvance(b, startIdx: startIdx, k: k + 1, clientId: cid, generation: gen)
+                return
+            }
+            let hadPage = b.page != nil
+            let t = nowSeconds()
+            b.page = p
+            b.idx = (i + 1) % n
+            b.clearUntil = hadPage ? t + kCutSeconds : t
+            b.pageStart = b.clearUntil
+            b.pageDwell = max(5, entry.dwell_s ?? 25)
+            b.lastDataRefresh = t
+            b.started = true
+            b.loading = false
+            if p.fromCache { self.usedCache = true }
+            self.needsDisplay = true
+        }
+    }
+
+    private func refreshData(_ b: Bay, now: Double) {
+        guard let cur = b.page, now - b.lastDataRefresh >= kDataRefresh else { return }
+        b.lastDataRefresh = now
+        let gen = generation
+        loadPage(cur.clientId, cur.pageId, fresh: true) { [weak self] p in
+            guard let self = self, gen == self.generation, let np = p, b.page === cur else { return }
+            if np.fromCache { self.usedCache = true } else { self.usedCache = false }
+            if np.hash != cur.hash { b.page = np }
+        }
+    }
+
+    private func step(_ b: Bay, now: Double) {
+        if !b.started && !b.loading && !b.rotation.isEmpty {
+            if b.firstAt == nil { b.firstAt = now + b.phase }
+            if let f = b.firstAt, now >= f, now - b.lastFailAt > 3 { advance(b, now: now) }
+        }
+        guard b.page != nil else { return }
+        if b.started && !b.loading && now >= b.pageStart + b.pageDwell {
+            advance(b, now: now)
+        }
+        if now >= b.clearUntil { refreshData(b, now: now) }
+    }
+
+    // MARK: drawing
 
     override func draw(_ rect: NSRect) {
-        NSColor.black.setFill()
-        rect.fill()
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fill(bounds)
+        layoutBays()
+        let rects = bayRects()
+        let now = nowSeconds()
+        if !running {
+            // Some hosts (e.g. the System Settings preview) may draw without ticking
+            // animateOneFrame; keep loading and advancing pages from draw in that case.
+            refreshConfigIfNeeded(force: false)
+            for b in bays { step(b, now: now) }
+            if !redrawScheduled {
+                redrawScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 30.0) { [weak self] in
+                    guard let self = self, !self.running else { return }
+                    self.redrawScheduled = false
+                    self.needsDisplay = true
+                }
+            }
+        }
+        var anyPage = false
+        for (i, b) in bays.enumerated() where i < rects.count {
+            if drawBay(ctx, b, rects[i], now: now) { anyPage = true }
+        }
+        if bays.count == 2 && rects.count == 2 {
+            let x = rects[0].maxX
+            ctx.setFillColor(NSColor(white: 0.02, alpha: 1).cgColor)
+            ctx.fill(NSRect(x: x, y: bounds.minY, width: kDividerWidth, height: bounds.height))
+            ctx.setFillColor(NSColor(white: 0.10, alpha: 1).cgColor)
+            ctx.fill(NSRect(x: x, y: bounds.minY, width: 1, height: bounds.height))
+        }
+        if !anyPage {
+            drawStatus(now: now)
+        } else if usedCache || !PageStore.shared.online {
+            drawBadge("CACHED")
+        }
     }
 
-    override func animateOneFrame() {
-        // All drawing happens inside the web view.
+    /// Maps a 1920x1080 top-left-origin page rect into this non-flipped view.
+    private func destRect(_ fit: NSRect, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat,
+                          logicalW: CGFloat, logicalH: CGFloat) -> NSRect {
+        let sx = fit.width / logicalW
+        let sy = fit.height / logicalH
+        return NSRect(x: fit.minX + x * sx,
+                      y: fit.minY + (logicalH - y - h) * sy,
+                      width: w * sx,
+                      height: h * sy)
     }
+
+    /// Crops an image in top-left pixel coordinates (CGImage cropping uses top-left origin).
+    private func crop(_ img: CGImage, _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat,
+                      logicalW: CGFloat, logicalH: CGFloat) -> CGImage? {
+        let px = CGFloat(img.width) / logicalW
+        let py = CGFloat(img.height) / logicalH
+        var r = CGRect(x: (x * px).rounded(), y: (y * py).rounded(),
+                       width: (w * px).rounded(), height: (h * py).rounded())
+        r = r.intersection(CGRect(x: 0, y: 0, width: img.width, height: img.height))
+        if r.isNull || r.width < 1 || r.height < 1 { return nil }
+        return img.cropping(to: r)
+    }
+
+    private func drawPart(_ ctx: CGContext, _ img: CGImage, fit: NSRect,
+                          _ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat,
+                          logicalW: CGFloat, logicalH: CGFloat, alpha: CGFloat = 1) {
+        guard w > 0, h > 0, let part = crop(img, x, y, w, h, logicalW: logicalW, logicalH: logicalH) else { return }
+        let d = destRect(fit, x, y, w, h, logicalW: logicalW, logicalH: logicalH)
+        if alpha < 1 {
+            ctx.saveGState()
+            ctx.setAlpha(alpha)
+            ctx.draw(part, in: d)
+            ctx.restoreGState()
+        } else {
+            ctx.draw(part, in: d)
+        }
+    }
+
+    private func fitRect(_ area: NSRect) -> NSRect {
+        let s = min(area.width / kLogicalW, area.height / kLogicalH)
+        let w = (kLogicalW * s).rounded()
+        let h = (kLogicalH * s).rounded()
+        return NSRect(x: (area.minX + (area.width - w) / 2).rounded(),
+                      y: (area.minY + (area.height - h) / 2).rounded(),
+                      width: w, height: h)
+    }
+
+    /// Returns true if a page was drawn.
+    private func drawBay(_ ctx: CGContext, _ b: Bay, _ area: NSRect, now: Double) -> Bool {
+        guard let page = b.page else { return false }
+        let fit = fitRect(area)
+        let lw = CGFloat(page.fg.width)
+        let lh = CGFloat(page.fg.height)
+        ctx.saveGState()
+        ctx.clip(to: area)
+        ctx.interpolationQuality = .high
+        ctx.draw(page.bg, in: fit)
+        if now < b.clearUntil {
+            ctx.restoreGState()
+            return true
+        }
+        let el = (now - b.pageStart) * 1000.0   // milliseconds since the page started printing
+
+        if let reveals = page.meta.reveals, !reveals.isEmpty {
+            for r in reveals {
+                let t0 = r.t0 ?? 0
+                if el < t0 { continue }
+                let x = CGFloat(r.x ?? 0), y = CGFloat(r.y ?? 0)
+                var rw = CGFloat(r.w ?? 0), rh = CGFloat(r.h ?? 0)
+                let dur = r.dur ?? 0
+                if dur > 0 && el < t0 + dur {
+                    let p = CGFloat((el - t0) / dur)
+                    if (r.dir ?? 0) == 1 { rw = (rw * p).rounded(.down) }
+                    else if (r.dir ?? 0) == 2 { rh = (rh * p).rounded(.down) }
+                }
+                drawPart(ctx, page.fg, fit: fit, x, y, rw, rh, logicalW: lw, logicalH: lh)
+            }
+        } else {
+            // No reveal metadata: print in horizontal bands, ~0.2 s each.
+            let bands = 24
+            let bandH = (lh / CGFloat(bands)).rounded(.up)
+            let shown = min(bands, Int(el / 200.0) + 1)
+            drawPart(ctx, page.fg, fit: fit, 0, 0, lw, CGFloat(shown) * bandH, logicalW: lw, logicalH: lh)
+        }
+
+        for bl in page.meta.blinks ?? [] {
+            let t0 = bl.t0 ?? 0
+            if el < t0 { continue }
+            let burst = bl.burst ?? 0
+            let period = bl.period ?? 0
+            let idle = bl.idle_burst ?? 0
+            var inFlicker = false
+            if el < t0 + burst {
+                inFlicker = true
+            } else if period > 0 && idle > 0 {
+                let ph = (el - t0 - burst).truncatingRemainder(dividingBy: period)
+                if ph < idle { inFlicker = true }
+            }
+            if !inFlicker { continue }
+            let seed = UInt32(truncatingIfNeeded: Int64(bl.seed ?? 0))
+            if flickerLit(seed: seed, el: el) { continue }
+            let x = CGFloat(bl.x ?? 0), y = CGFloat(bl.y ?? 0)
+            let w = CGFloat(bl.w ?? 0), h = CGFloat(bl.h ?? 0)
+            let pct = CGFloat(max(0, min(100, bl.dim ?? 25)) / 100.0)
+            drawPart(ctx, page.bg, fit: fit, x, y, w, h, logicalW: lw, logicalH: lh)
+            drawPart(ctx, page.fg, fit: fit, x, y, w, h, logicalW: lw, logicalH: lh, alpha: pct)
+        }
+        ctx.restoreGState()
+        return true
+    }
+
+    private func flickerLit(seed: UInt32, el: Double) -> Bool {
+        let step = UInt32(truncatingIfNeeded: Int64(max(0, (el / 110.0).rounded(.down))))
+        var hash = seed &* 7919 &+ step &* 2654435761
+        hash = hash ^ (hash >> 13)
+        hash = hash &* 1274126177
+        return ((hash >> 16) % 100) < 52
+    }
+
+    private func monoFont(_ size: CGFloat) -> NSFont {
+        return NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    private func drawText(_ s: String, at p: NSPoint, size: CGFloat, color: NSColor, centered: Bool) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: monoFont(size),
+            .foregroundColor: color,
+            .kern: size * 0.15,
+        ]
+        let str = NSAttributedString(string: s, attributes: attrs)
+        var origin = p
+        if centered { origin.x -= str.size().width / 2 }
+        str.draw(at: origin)
+    }
+
+    private func drawStatus(now: Double) {
+        let unit = max(bounds.height / 1080.0, 0.12)
+        let store = PageStore.shared
+        let mid = NSPoint(x: bounds.midX, y: bounds.midY)
+        if store.online || now - startedAt < 8 || store.lastError.isEmpty {
+            if now - startedAt < 0.5 && !store.online { return }
+            drawText("GAIA GARDENS · CONNECTING...", at: NSPoint(x: mid.x, y: mid.y),
+                     size: 22 * unit, color: NSColor(calibratedRed: 0.10, green: 0.42, blue: 0.48, alpha: 1), centered: true)
+            return
+        }
+        let amber = NSColor(calibratedRed: 0.55, green: 0.36, blue: 0.08, alpha: 1)
+        drawText("GAIA GARDENS · DISPLAY SERVER UNREACHABLE", at: NSPoint(x: mid.x, y: mid.y + 30 * unit),
+                 size: 22 * unit, color: amber, centered: true)
+        drawText(store.lastErrorURL, at: NSPoint(x: mid.x, y: mid.y - 5 * unit),
+                 size: 16 * unit, color: amber, centered: true)
+        drawText(store.lastError, at: NSPoint(x: mid.x, y: mid.y - 35 * unit),
+                 size: 16 * unit, color: amber, centered: true)
+    }
+
+    private func drawBadge(_ s: String) {
+        let unit = max(bounds.height / 1080.0, 0.12)
+        let size = 12 * unit
+        let attrs: [NSAttributedString.Key: Any] = [.font: monoFont(size), .kern: size * 0.15]
+        let w = NSAttributedString(string: s, attributes: attrs).size().width
+        drawText(s, at: NSPoint(x: bounds.maxX - 14 * unit - w, y: bounds.minY + 10 * unit),
+                 size: size, color: NSColor(white: 0.23, alpha: 1), centered: false)
+    }
+
+    // MARK: options sheet
 
     override var hasConfigureSheet: Bool { return true }
 
@@ -292,7 +882,6 @@ final class HAL9000View: ScreenSaverView {
         l2.frame = NSRect(x: 20, y: 120, width: 120, height: 22)
         l2.alignment = .right
         let tf = NSTextField(frame: NSRect(x: 150, y: 118, width: 280, height: 24))
-        tf.placeholderString = kDefaultServer
         serverField = tf
 
         let note = NSTextField(wrappingLabelWithString:
@@ -328,13 +917,14 @@ final class HAL9000View: ScreenSaverView {
     @objc private func saveConfig(_ sender: Any?) {
         if let d = saverDefaults() {
             d.set(setupPopup?.indexOfSelectedItem == 1 ? "downstairs" : "office", forKey: kSetupKey)
-            var s = (serverField?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if s.isEmpty { s = kDefaultServer }
+            var s = normalizeServer(serverField?.stringValue ?? "")
+            if s.isEmpty { s = currentServer() }
             d.set(s, forKey: kServerKey)
             d.synchronize()
         }
         closeSheet()
-        loadIfNeeded(force: true)
+        lastConfigFetch = -1000
+        needsDisplay = true
     }
 
     private func closeSheet() {
