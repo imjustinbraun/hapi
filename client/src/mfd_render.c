@@ -430,6 +430,28 @@ static void draw_label(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_c
                           mfd_json_str(w, "align", "left"), mfd_json_str(w, "text", ""), col);
 }
 
+static mfd_color_t cg_color(const mfd_json_val_t *obj, const char *key, mfd_color_t def);
+static mfd_color_t cg_dark(mfd_color_t c);
+
+/* Optional coloured outline chip in a table cell (N1 category chips, Dec 22, 2026):
+   cell = {"t":"PKG", "chip":true, "rgb":[r,g,b]}. Drawn like the Trello owner chips
+   (dark tint fill, 2 px border, text in the chip colour) with the 24 px face. */
+static void draw_table_chip(mfd_fb_t *fb, const mfd_font_face_t *fr, int x, int y, int col_w,
+                            const char *text, const mfd_json_val_t *cell, bool stale) {
+    const mfd_font_face_t *f = mfd_font_nearest(24);
+    mfd_color_t col = stale ? MFD_COL_GRAY : cg_color(cell, "rgb", MFD_COL_WHITE);
+    if (!stale && strcmp(mfd_json_str(cell, "c", ""), "black") == 0) return;  /* level 3 flash off-phase */
+    int h = 30;
+    int w = mfd_font_measure(f, text) + 22;
+    if (w < 104) w = 104;
+    if (w > col_w - 8) w = col_w - 8;
+    int top = y + (fr->cell_h - h) / 2;
+    mfd_color_t fill = stale ? mfd_rgb565(16, 16, 16) : cg_dark(cg_dark(col));
+    mfd_fb_fill_rect(fb, x, top, w, h, fill);
+    mfd_fb_stroke_rect(fb, x, top, w, h, 2, col);
+    mfd_font_draw_aligned(fb, f, x, top + (h - f->cell_h) / 2, w, "center", text, col);
+}
+
 static void draw_table(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_ctx_t *ctx) {
     px_rect_t r = grid_rect(fb, w);
     bool stale = is_widget_stale(w, ctx);
@@ -471,6 +493,11 @@ static void draw_table(mfd_fb_t *fb, const mfd_json_val_t *w, const mfd_render_c
                 const char *key = mfd_json_str(c, "key", "");
                 const mfd_json_val_t *cell = mfd_json_get(cells, key);
                 if (!cell) continue;
+                const mfd_json_val_t *rgb = mfd_json_get(cell, "rgb");
+                if (mfd_json_bool(cell, "chip", false) && rgb && rgb->type == JSON_ARRAY && mfd_json_str(cell, "t", "")[0]) {
+                    draw_table_chip(fb, fr, col_x[ci], y, col_w[ci], mfd_json_str(cell, "t", ""), cell, stale);
+                    continue;
+                }
                 mfd_color_t cc = stale ? MFD_COL_GRAY : mfd_color_from_name(mfd_json_str(cell, "c", "white"));
                 mfd_font_draw_aligned(fb, fr, col_x[ci], y, col_w[ci], mfd_json_str(c, "align", "left"),
                                       mfd_json_str(cell, "t", ""), cc);

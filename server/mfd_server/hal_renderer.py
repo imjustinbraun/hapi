@@ -1054,7 +1054,8 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
     y = 280
     stext(d, (x0, y), str(w.get("title", "NEEDS ATTENTION")), F(MONO, 21), dim, 2, "lm")
     hline(d, x0, x1, y + 20, line, 2)
-    cols = [(x0, "NO"), (x0 + 70, "LVL"), (x0 + 200, "ITEM"), (1330, "FOR"), (x1, "DUE / AGE")]
+    # CAT (domain category chip, Dec 22, 2026) sits between the LVL severity badge and ITEM.
+    cols = [(x0, "NO"), (x0 + 70, "LVL"), (x0 + 196, "CAT"), (x0 + 350, "ITEM"), (1330, "FOR"), (x1, "DUE / AGE")]
     for cx, lab in cols:
         stext(d, (cx, y + 44), lab, F(MONO, 18), dim, 2, "rm" if lab == "DUE / AGE" else "lm")
     reveals.append(_rev(x0 - 4, y - 16, x1 - x0 + 10, 74, 350, 260, 1))
@@ -1077,8 +1078,21 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
             stext(d, (x0 + 80, yy), lvl, fnt, P["ptxt"], 3, "lm")
             blinks.append(_blk(lbox, 650 + i * 160, 2200, 3400, 750, 15, 70 + i))
 
-        item_t = str((c.get("item") or {}).get("t", "")).upper()[:46]
-        stext(d, (x0 + 200, yy), item_t, F(MONO, 22), ink, 1, "lm")
+        # Category chip: thin coloured outline + coloured code on the dark panel, so it
+        # reads differently from the filled/!outlined LVL severity badge.
+        cc = c.get("cat") or {}
+        cat_t = str(cc.get("t", "")).upper()
+        if cat_t and (c.get("lvl") or {}).get("c") != "black":
+            rgb = cc.get("rgb")
+            cat_col = "#{:02x}{:02x}{:02x}".format(*(int(v) for v in rgb)) if isinstance(rgb, (list, tuple)) and len(rgb) == 3 else ink
+            cfnt = F(ALDRICH, 16)
+            cw = spaced_len(d, cat_t, cfnt, 2) + 18
+            cbox = (int(x0 + 196), int(yy - 13), int(x0 + 196 + max(cw, 92)), int(yy + 13))
+            d.rounded_rectangle(cbox, 4, outline=cat_col, width=2)
+            stext(d, ((cbox[0] + cbox[2]) / 2, yy), cat_t, cfnt, cat_col, 2, "mm")
+
+        item_t = str((c.get("item") or {}).get("t", "")).upper()[:40]
+        stext(d, (x0 + 350, yy), item_t, F(MONO, 22), ink, 1, "lm")
         who = str((c.get("who") or {}).get("t", "")).upper()
         if who in OWNER:
             owner_chip(d, 1330, yy, who, h=26, size=15)

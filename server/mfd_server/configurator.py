@@ -170,6 +170,7 @@ def _notif_state(server) -> dict:
     def row(it, rec=None):
         d = {"key": it.okey, "level": it.level, "item": it.text, "who": it.who, "when": it.when,
              "hidden": rec is not None, "overridden": rec is not None}
+        d.update(notif.category_info(getattr(it, "category", "") or notif.classify(it)))
         if rec is not None:
             mode = rec.get("mode") or "dismiss"
             d["mode"] = mode
@@ -192,6 +193,9 @@ def _notif_state(server) -> dict:
              "who": rec.get("who") or "", "when": "", "hidden": True, "overridden": True,
              "inactive": True, "mode": mode, "cleared": bool(rec.get("cleared")),
              "hidden_at": _fmt_local(rec.get("ts"), tz_name)}
+        d.update(notif.category_info(notif.classify_fields(
+            str(rec.get("text") or ""), str(rec.get("who") or ""), str(rec.get("source") or ""),
+            str(rec.get("id") or k.split("|", 1)[0]))))
         if mode == "silence":
             d["until_text"] = _fmt_local(rec.get("until"), tz_name)
         inactive.append(d)
@@ -208,6 +212,7 @@ def _notif_state(server) -> dict:
         "ha_silence_entity": notif.HA_SILENCE_ENTITY,
         "ha_silence_available": bool(getattr(notif.HA_SYNC, "ha_available", False)),
         "confirm_window_s": notif.CONFIRM_WINDOW_S,
+        "categories": notif.categories_table(),
     }
 
 

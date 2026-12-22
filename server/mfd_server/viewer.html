@@ -598,6 +598,25 @@
     drawAligned(f, r.x + 12, r.y + Math.floor((r.h - f.cellH) / 2), r.w - 24, w.align || "left", w.text || "", col);
   }
 
+  function drawCellChip(fr, x, y, colW, cell, stale) {
+    const f = nearestFace(24);
+    const t = String(cell.t || "");
+    const col = stale ? COLORS.gray : (cell.c === "black" ? COLORS.black : rgbStr(cell.rgb[0], cell.rgb[1], cell.rgb[2]));
+    if (col === COLORS.black) return;
+    const h = 30;
+    const w = Math.min(colW - 8, Math.max(104, t.length * f.adv + 22));
+    const top = y + (fr.cellH - h) / 2;
+    ctx.save();
+    ctx.fillStyle = rgbStr(cell.rgb[0] / 6, cell.rgb[1] / 6, cell.rgb[2] / 6);
+    if (stale) ctx.fillStyle = "#101010";
+    ctx.fillRect(x, top, w, h);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = col;
+    ctx.strokeRect(x + 1, top + 1, w - 2, h - 2);
+    ctx.restore();
+    drawAligned(f, x, top + (h - f.cellH) / 2, w, "center", t, col);
+  }
+
   function drawTable(w) {
     const r = gridRect(w);
     const stale = isWidgetStale(w);
@@ -628,6 +647,11 @@
         const c = cols[ci];
         const cell = cells[c.key];
         if (!cell) continue;
+        if (cell.chip && Array.isArray(cell.rgb) && cell.t) {
+          // Domain category chip (N1, Dec 22, 2026): coloured outline + code.
+          drawCellChip(fr, colX[ci], y, colW[ci], cell, stale);
+          continue;
+        }
         const cc = stale ? COLORS.gray : colorFromName(cell.c || "white");
         drawAligned(fr, colX[ci], y, colW[ci], c.align || "left", cell.t || "", cc);
       }

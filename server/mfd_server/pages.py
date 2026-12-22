@@ -1731,6 +1731,13 @@ def build_page_t2(store=None, client_id: str = "", tz_name: str = "America/Chica
     return "TRELLO BOARD", [w]
 
 
+# Nearest named colour for clients that only know the named palette (pre-0.4.2).
+_CAT_FALLBACK = {
+    "PKG": "blue", "SALE": "magenta", "HOME": "cyan", "YARD": "green", "GARAGE": "white",
+    "BILLS": "magenta", "HEALTH": "cyan", "COMMS": "blue", "ADMIN": "white",
+}
+
+
 def build_page_n1(
     store: HAStore,
     client_id: str,
@@ -1780,15 +1787,24 @@ def build_page_n1(
         c_item = "black" if blank else ("red" if it.level == 3 else "white")
         c_who = "black" if blank else "gray"
         c_when = "black" if blank else (lc if it.level >= 2 else "amber")
+        # Domain category chip (Dec 22, 2026): independent of the LVL severity column.
+        # "chip"/"rgb" are drawn as a coloured outline chip by client >= 0.4.2 and the
+        # browser viewer; older clients show the code as plain text in the nearest
+        # named colour ("c").
+        cat = notif.category_info(getattr(it, "category", "") or notif.classify(it))
+        cat_cell = {"t": "" if blank else cat["category"], "c": "black" if blank else _CAT_FALLBACK[cat["category"]],
+                    "chip": True, "rgb": cat["category_color"], "label": cat["category_label"]}
         rows.append({"cells": {
             "lvl": {"t": level_name[it.level], "c": c_lvl},
-            "item": {"t": _fit(it.text, 44), "c": c_item},
+            "cat": cat_cell,
+            "item": {"t": _fit(it.text, 36), "c": c_item},
             "who": {"t": _fit(it.who, 10), "c": c_who},
             "when": {"t": _fit(it.when, 17), "c": c_when},
         }})
     if not shown:
         rows.append({"cells": {
             "lvl": {"t": "", "c": "gray"},
+            "cat": {"t": "", "c": "gray"},
             "item": {"t": "NO URGENT OR IMPORTANT ITEMS", "c": "green"},
             "who": {"t": "", "c": "gray"},
             "when": {"t": "", "c": "gray"},
@@ -1807,7 +1823,8 @@ def build_page_n1(
         "title": "NEEDS ATTENTION · " + " · ".join(parts),
         "columns": [
             {"key": "lvl", "title": "LVL", "chars": 5, "align": "left"},
-            {"key": "item", "title": "ITEM", "chars": 44, "align": "left"},
+            {"key": "cat", "title": "CAT", "chars": 7, "align": "left"},
+            {"key": "item", "title": "ITEM", "chars": 36, "align": "left"},
             {"key": "who", "title": "FOR", "chars": 10, "align": "left"},
             {"key": "when", "title": "DUE / AGE", "chars": 17, "align": "left"},
         ],

@@ -120,6 +120,10 @@ class Item:
     sort_ts: float = 0.0
     source: str = ""
     episode: str = ""      # changes when the same condition happens again
+    # Domain category (Dec 22, 2026): independent of level. "" = auto-classify.
+    category: str = ""
+    kind: str = ""         # inbox kind, when the item came from the inbox
+    labels: tuple = ()     # Trello card labels
 
     @property
     def okey(self) -> str:
@@ -430,6 +434,165 @@ def _who_for_card(card) -> str:
     return "/".join(dict.fromkeys(names)) or "FAMILY"
 
 
+# ---------------------------------------------------------------- domain categories
+# Dec 22, 2026, approved by Justin: nine colour-coded domain chips on N1.
+# A category says WHAT an item is about. It is strictly separate from the severity
+# level (3 master warning / 2 caution / 1 advisory), which keeps control of grouping,
+# order, the red/amber indicators, Silence/Dismiss and the chime.
+NOTIFICATION_CATEGORIES: dict[str, dict] = {
+    "PKG":    {"label": "Packages",          "rgb": (90, 200, 255)},   # bright sky blue
+    "SALE":   {"label": "Pickups / Sales",   "rgb": (235, 90, 210)},   # magenta
+    "HOME":   {"label": "Home / Systems",    "rgb": (70, 225, 220)},   # cyan
+    "YARD":   {"label": "Property & Forest", "rgb": (70, 215, 115)},   # emerald green
+    "GARAGE": {"label": "Garage / Fleet",    "rgb": (175, 190, 210)},  # steel / silver
+    "BILLS":  {"label": "Bills & Renewals",  "rgb": (180, 120, 255)},  # purple
+    "HEALTH": {"label": "Health & Training", "rgb": (55, 190, 175)},   # teal
+    "COMMS":  {"label": "Messages & RSVPs",  "rgb": (95, 145, 255)},   # royal blue
+    "ADMIN":  {"label": "Admin / Deadlines", "rgb": (235, 240, 245)},  # white
+}
+CATEGORY_ORDER = tuple(NOTIFICATION_CATEGORIES)
+
+# Names accepted in an explicit "category" field or a [TAG] in the text.
+_CATEGORY_ALIASES = {
+    "PKG": "PKG", "PACKAGE": "PKG", "PACKAGES": "PKG", "DELIVERY": "PKG",
+    "SALE": "SALE", "SALES": "SALE", "PICKUP": "SALE", "PICKUPS": "SALE", "MARKETPLACE": "SALE",
+    "HOME": "HOME", "SYSTEMS": "HOME", "HOUSE": "HOME",
+    "YARD": "YARD", "PROPERTY": "YARD", "FOREST": "YARD", "OUTDOOR": "YARD",
+    "GARAGE": "GARAGE", "FLEET": "GARAGE", "VEHICLE": "GARAGE", "VEHICLES": "GARAGE",
+    "BILLS": "BILLS", "BILL": "BILLS", "BILLING": "BILLS", "PAYMENTS": "BILLS", "SUBSCRIPTIONS": "BILLS",
+    "HEALTH": "HEALTH", "TRAINING": "HEALTH", "FITNESS": "HEALTH",
+    "COMMS": "COMMS", "MESSAGES": "COMMS", "RSVP": "COMMS", "RSVPS": "COMMS",
+    "ADMIN": "ADMIN", "DEADLINES": "ADMIN",
+}
+
+# Bot labels (Trello / bot notifications) -> default category.
+BOT_CATEGORY = {
+    "LEROY": "SALE", "ARTHUR": "GARAGE", "HENRY": "BILLS", "CHARLES": "HEALTH",
+    "EUGENE": "COMMS", "CLIFFORD": "YARD", "BUFORD": "HOME", "ELMER": "ADMIN",
+}
+
+# Inbox kinds -> category (used when the bot did not set one).
+INBOX_KIND_CATEGORY = {
+    "failed_payment": "BILLS", "cancel_deadline": "BILLS", "vehicle_fault": "GARAGE",
+    "service_overdue": "GARAGE", "family_text": "COMMS", "package": "PKG", "parts": "GARAGE",
+}
+
+# Keyword overrides, checked in this order (first match wins), on whole words.
+_KEYWORD_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("PKG", ("package", "packages", "parcel", "parcels", "tracking", "usps", "ups", "fedex", "dhl",
+             "delivery", "deliveries", "delivered", "in transit", "in-transit", "shipment", "shipments",
+             "out for delivery", "return label", "amazon order", "orders")),
+    ("SALE", ("marketplace", "fb marketplace", "buyer", "buyers", "pickup", "pickups", "pick up",
+              "sale", "sales", "sell", "selling", "listing", "listed")),
+    ("BILLS", ("bill", "bills", "invoice", "invoices", "renewal", "renewals", "renew", "subscription",
+               "subscriptions", "payment", "payments", "autopay", "refund", "reimbursement",
+               "reimburse", "membership", "premium", "tax", "taxes", "fsa", "hsa")),
+    ("GARAGE", ("oil change", "oil", "tire", "tires", "car", "cars", "lexus", "tesla", "land cruiser",
+                "cruiser", "rx350", "chainsaw", "chainsaws", "mower", "mowers", "snowblower",
+                "generator", "log splitter", "woodchipper", "chipper", "pressure washer", "vehicle",
+                "vehicles", "truck", "registration", "stihl", "deere", "tractor", "garage", "garage door")),
+    ("HEALTH", ("workout", "workouts", "rowing", "row", "yoga", "weigh", "weigh-in", "weigh-ins",
+                "weight", "prescription", "doctor", "dentist", "dental", "medical", "lab results",
+                "fasting", "back pain", "pain", "physical therapy", "checkup", "check-up", "vo2",
+                "training", "gym", "nourish", "nutrition", "sleep")),
+    ("COMMS", ("text", "texts", "rsvp", "rsvps", "reply", "replies", "missed call", "invitation",
+               "invite", "voicemail")),
+    ("YARD", ("weather", "freeze", "frost", "snow", "ice", "wind", "storm", "yard", "garden",
+              "gardening", "fence", "fencing", "firewood", "lawn", "leaves", "mulch", "trees",
+              "tree", "gutters", "sprinkler", "irrigation")),
+    ("HOME", ("hvac", "furnace", "woodstove", "wood stove", "thermostat", "nest", "t-relay", "trelay",
+              "door", "doors", "lock", "locks", "camera", "cameras", "alarm", "network", "wifi",
+              "wi-fi", "power", "electric", "electrics", "electrical", "sensor", "sensors", "leak",
+              "water heater", "sump", "air quality", "smoke", "filter", "filters")),
+)
+_KEYWORD_RES = tuple(
+    (code, re.compile(r"(?<![a-z0-9])(?:" + "|".join(re.escape(k) for k in kws) + r")(?![a-z0-9])"))
+    for code, kws in _KEYWORD_RULES
+)
+_TAG_RE = re.compile(r"\[\s*([A-Za-z][A-Za-z /&-]{1,20}?)\s*\]")
+
+
+def normalize_category(value) -> str | None:
+    """Return a category code for a code/label/alias, or None."""
+    if value is None:
+        return None
+    key = str(value).strip().upper()
+    if not key:
+        return None
+    return _CATEGORY_ALIASES.get(key)
+
+
+def tag_category(text: str) -> str | None:
+    """Category from a [PKG] / [Packages]-style tag in text, or None."""
+    for m in _TAG_RE.finditer(text or ""):
+        code = normalize_category(m.group(1))
+        if code:
+            return code
+    return None
+
+
+def _keyword_category(text: str) -> str | None:
+    t = (text or "").lower()
+    for code, rx in _KEYWORD_RES:
+        if rx.search(t):
+            return code
+    return None
+
+
+def classify_fields(text: str = "", who: str = "", source: str = "", item_id: str = "",
+                   kind: str = "", labels=(), explicit: str = "") -> str:
+    """Pick the domain category code for a notification.
+
+    Order: explicit category field > [TAG] in the text > source defaults (house
+    systems from Home Assistant / cameras, weather -> YARD) > inbox kind >
+    keyword overrides > bot label > ADMIN.
+    """
+    code = normalize_category(explicit)
+    if code:
+        return code
+    code = tag_category(text)
+    if code:
+        return code
+    src = (source or "").lower()
+    iid = item_id or ""
+    if src == "weather" or iid.startswith("wx_"):
+        return "YARD"
+    if src in ("ha", "protect") or (not src and iid.split(":", 1)[0] in (
+            "alarm_triggered", "co2_high", "pm25_warn", "pm25_caut", "snd", "det", "alarm_unavailable",
+            "unlocked", "offline", "ha_disconnected")):
+        return "HOME"
+    if src == "inbox" or iid.startswith("inbox:"):
+        code = INBOX_KIND_CATEGORY.get(kind or "")
+        if code:
+            return code
+    code = _keyword_category(text)
+    if code:
+        return code
+    owners = [w.strip().upper() for w in re.split(r"[/,]", who or "") if w.strip()]
+    owners += [str(x).strip().upper() for x in (labels or ())]
+    for o in owners:
+        if o in BOT_CATEGORY:
+            return BOT_CATEGORY[o]
+    return "ADMIN"
+
+
+def classify(it: "Item") -> str:
+    return classify_fields(it.text, it.who, it.source, it.id, getattr(it, "kind", ""),
+                           getattr(it, "labels", ()), getattr(it, "category", ""))
+
+
+def category_info(code: str) -> dict:
+    code = normalize_category(code) or "ADMIN"
+    c = NOTIFICATION_CATEGORIES[code]
+    r, g, b = c["rgb"]
+    return {"category": code, "category_label": c["label"], "category_color": [r, g, b],
+            "category_hex": "#{:02x}{:02x}{:02x}".format(r, g, b)}
+
+
+def categories_table() -> list[dict]:
+    return [category_info(code) for code in CATEGORY_ORDER]
+
+
 # ---------------------------------------------------------------- inbox
 def read_inbox(now: float, tz: ZoneInfo) -> tuple[list[Item], str]:
     """Items written by other bots. Missing file = no items."""
@@ -484,9 +647,19 @@ def read_inbox(now: float, tz: ZoneInfo) -> tuple[list[Item], str]:
                     when = _age(sort_ts, now)
             except ValueError:
                 pass
-        out.append(Item(id="inbox:" + str(e.get("id") or f"{kind}-{i}"), level=level, text=text,
-                        who=who or "FAMILY", when=when, sort_ts=sort_ts, source="inbox",
-                        episode=str(since or "")))
+        explicit = ""
+        for fld in ("category", "cat", "domain"):
+            if e.get(fld):
+                explicit = str(e.get(fld))
+                break
+        it = Item(id="inbox:" + str(e.get("id") or f"{kind}-{i}"), level=level, text=text,
+                  who=who or "FAMILY", when=when, sort_ts=sort_ts, source="inbox",
+                  episode=str(since or ""), kind=kind)
+        it.category = normalize_category(explicit) or ""
+        if not it.category:
+            # A [PKG]-style tag in the bot's text or title also sets the category.
+            it.category = tag_category(" ".join(str(e.get(k) or "") for k in ("text", "title", "from"))) or ""
+        out.append(it)
     return out, ""
 
 
@@ -602,6 +775,7 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
                 continue
             name = _ascii(c.name)
             who = _who_for_card(c)
+            clabels = tuple(str(x) for x in (getattr(c, "labels", ()) or ()))
             key = f"trello:{c.list_name}:{name}"
             if key in seen_cards:
                 continue
@@ -616,20 +790,20 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
                     days = (today - dd).days
                     items.append(Item(key, 2, f"OVERDUE TASK: {name}", who,
                                       f"DUE {_fmt_day(dd, today)}" + (f" ({days}D)" if days > 0 else ""),
-                                      dt.timestamp(), "trello"))
+                                      dt.timestamp(), "trello", labels=clabels))
                     continue
                 if dt.timestamp() - now <= 86400:
-                    items.append(Item(key, 1, f"DUE WITHIN 24H: {cat}", who, "DUE " + due_txt, dt.timestamp(), "trello"))
+                    items.append(Item(key, 1, f"DUE WITHIN 24H: {cat}", who, "DUE " + due_txt, dt.timestamp(), "trello", labels=clabels))
                     continue
                 if dd <= week_end:
-                    items.append(Item(key, 1, f"TASK DUE: {name}", who, "DUE " + due_txt, dt.timestamp(), "trello"))
+                    items.append(Item(key, 1, f"TASK DUE: {name}", who, "DUE " + due_txt, dt.timestamp(), "trello", labels=clabels))
                     continue
             if due is None:
                 # No due date on the card: only flag it if it is not on the calendar either.
                 if not _matches_calendar(c.name, summaries):
-                    items.append(Item(key, 1, f"UNSCHEDULED: {name}", who, c.list_name.upper(), now + idx, "trello"))
+                    items.append(Item(key, 1, f"UNSCHEDULED: {name}", who, c.list_name.upper(), now + idx, "trello", labels=clabels))
             elif not _matches_calendar(c.name, summaries):
-                items.append(Item(key, 1, f"NOT ON CALENDAR: {name}", who, "DUE " + due_txt, dt.timestamp(), "trello"))
+                items.append(Item(key, 1, f"NOT ON CALENDAR: {name}", who, "DUE " + due_txt, dt.timestamp(), "trello", labels=clabels))
 
     # ---- Camera detections (level 1)
     det_types = {"person": "PERSON DETECTED"}
@@ -648,6 +822,9 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
     _update_sources(store, cal, trello, history if history is not None else HISTORY, now, bool(err))
 
     items.sort(key=lambda it: (-it.level, it.sort_ts if it.level >= 2 else 0, it.sort_ts))
+    for it in items:
+        # Category is a display attribute only: it never changes level, order or hiding.
+        it.category = classify(it)
     return items
 
 
