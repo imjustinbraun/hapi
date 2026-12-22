@@ -20,6 +20,7 @@ WATCHED_ENTITIES: frozenset[str] = frozenset({
     "sensor.wn1820b_temperature_3",
     "sensor.wn1820b_humidity_3",
     "sensor.hvac_target_ale_s_office",
+    "sensor.wn1820b_dewpoint_3",  # Attic dew point (a1), added Dec 22, 2026
     # House & HVAC
     "sensor.hvac_controller",
     "sensor.hvac_house_temperature",

@@ -1114,9 +1114,212 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
 
 
 # =========================================================================
+# a1: Ale's Office Comfort (blue) - added Dec 22, 2026
+# =========================================================================
+def _a1_col(P: dict[str, str], c: Any, fallback: str | None = None) -> str:
+    """Map a 767 widget colour name to a HAL ink colour."""
+    return {
+        "amber": "#ffe2a6", "red": "#ffb3b3", "green": P["ink"], "cyan": P["ink"],
+        "magenta": "#f3c6ff", "white": P["ink"], "gray": P["dim"],
+    }.get(str(c or ""), fallback or P["ink"])
+
+
+def _render_a1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "blue"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line = P["ink"], P["dim"], P["line"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    hdr = Wd.get("hdr") or {}
+    out = hdr.get("outdoor") or {}
+    pg = hdr.get("page") or {"i": 1, "n": 1}
+    _header(
+        d, P,
+        "GAIA GARDENS  \u00b7  ENVIRONMENTAL CONTROL",
+        "AC 01", "ALE OFFICE",
+        "OUT " + str(out.get("value", "--")).replace("\u00b0", " "),
+        _local_clock_str(tz_name),
+        left2="SRC " + str(out.get("src", "")),
+        right2=f"PAGE {int(pg.get('i', 1)):02d}/{int(pg.get('n', 1)):02d}",
+        reveals=reveals, blinks=blinks, seed=17,
+    )
+
+    def vtext(wid: str) -> str:
+        return str((Wd.get(wid) or {}).get("value", "--"))
+
+    # ---- Left: hero attic temperature -------------------------------------
+    hero = Wd.get("temp_hero") or {}
+    x0, x1 = 70, 760
+    top = 272
+    stext(d, (x0, top), "ATTIC  /  ALE'S OFFICE  TEMPERATURE", F(MONO, 22), dim, 3, "lm")
+    hline(d, x0, x1, top + 22, line, 2)
+    hv = str(hero.get("value", "--"))
+    hcol = _a1_col(P, hero.get("color"))
+    big = F(MONOB, 190)
+    tw = d.textlength(hv, font=big)
+    cx = (x0 + x1) / 2
+    d.text((cx - tw / 2 - 30, 455), hv, font=big, fill=hcol, anchor="lm")
+    stext(d, (cx + tw / 2 - 10, 400), "DEG F", F(ALDRICH, 30), dim, 4, "lm")
+    trend = str(hero.get("trend") or "")
+    if trend in ("up", "down"):
+        tx = cx + tw / 2 + 70
+        if trend == "up":
+            d.polygon([(tx, 520), (tx + 36, 520), (tx + 18, 486)], fill=hcol)
+        else:
+            d.polygon([(tx, 486), (tx + 36, 486), (tx + 18, 520)], fill=hcol)
+    sub = str(hero.get("sub") or "")
+    if sub:
+        stext(d, (cx, 590), sub.replace("\u00b0", " "), F(MONO, 34), _a1_col(P, hero.get("sub_color")), 4, "mm")
+    reveals.append(_rev(x0 - 4, top - 16, x1 - x0 + 10, 360, 350, 420, 1))
+
+    # Status annunciators under the hero
+    stats = [("a1_alarm", "ALARM"), ("a1_doors", "DOORS"), ("a1_furnace", "FURNACE"), ("a1_blower", "BLOWER")]
+    bw = (x1 - x0 - 3 * 16) / 4
+    by0, by1 = 640, 742
+    for i, (wid, lab) in enumerate(stats):
+        w = Wd.get(wid) or {}
+        bx0 = x0 + i * (bw + 16)
+        bx1 = bx0 + bw
+        on = w.get("state") == "on"
+        col = _a1_col(P, w.get("color"), dim) if on else dim
+        d.rounded_rectangle((bx0, by0, bx1, by1), 8, outline=col if on else line, width=2)
+        stext(d, ((bx0 + bx1) / 2, by0 + 26), str(w.get("text") or lab), F(ALDRICH, 18), dim, 3, "mm")
+        t2 = str(w.get("text2") or "--")
+        size = 26 if len(t2) <= 9 else 20
+        stext(d, ((bx0 + bx1) / 2, by0 + 66), t2, F(MONOB, size), col, 2, "mm")
+        reveals.append(_rev(bx0 - 2, by0 - 2, bw + 4, by1 - by0 + 4, 800 + i * 90, 220, 1))
+
+    # ---- Right: comfort readouts ------------------------------------------
+    rx0, rx1 = 830, 1850
+    stext(d, (rx0, top), "COMFORT  READOUTS", F(MONO, 22), dim, 3, "lm")
+    hline(d, rx0, rx1, top + 22, line, 2)
+    rows = [
+        ("TARGET", "a1_target", "DEG F"),
+        ("HUMIDITY", "a1_rh", "%"),
+        ("DEW POINT", "a1_dew", "DEG F"),
+        ("HOUSE AVG", "a1_house", "DEG F"),
+        ("NEST SET", "a1_nest", "DEG F"),
+    ]
+    y = top + 66
+    pitch = 66
+    for i, (lab, wid, unit) in enumerate(rows):
+        w = Wd.get(wid) or {}
+        stext(d, (rx0, y), lab, F(MONO, 30), ink, 3, "lm")
+        note = str(w.get("sub") or "").replace("\u00b0", " ")
+        if note:
+            stext(d, (rx0 + 330, y), note, F(MONO, 22), dim, 2, "lm")
+        stext(d, (rx1 - 120, y), str(w.get("value", "--")), F(MONOB, 44),
+              _a1_col(P, w.get("color")), 2, "rm")
+        stext(d, (rx1, y + 6), unit, F(ALDRICH, 20), dim, 2, "rm")
+        reveals.append(_rev(rx0 - 4, y - pitch / 2 + 2, rx1 - rx0 + 10, pitch - 4, 500 + i * 120, 220, 1))
+        y += pitch
+    hline(d, rx0, rx1, y - pitch / 2 + 4, line, 2)
+
+    # Humidity bar
+    bar = Wd.get("rh_bar") or {}
+    bary = y + 6
+    stext(d, (rx0, bary), "ATTIC RH", F(MONO, 22), dim, 3, "lm")
+    bx0, bx1 = rx0 + 170, rx1 - 150
+    try:
+        bv = float(bar.get("value") or 0)
+    except (TypeError, ValueError):
+        bv = 0.0
+    bmin = float(bar.get("min", 0) or 0)
+    bmax = float(bar.get("max", 100) or 100)
+    frac = max(0.0, min(1.0, (bv - bmin) / (bmax - bmin if bmax > bmin else 1)))
+    d.rectangle((bx0, bary - 14, bx1, bary + 14), outline=line, width=2)
+    if frac > 0 and str(bar.get("value_text", "--")) != "--":
+        d.rectangle((bx0 + 3, bary - 11, bx0 + 3 + (bx1 - bx0 - 6) * frac, bary + 11),
+                    fill=_a1_col(P, bar.get("fill")))
+    for tk in bar.get("ticks") or []:
+        try:
+            tf = (float(tk.get("at")) - bmin) / (bmax - bmin)
+        except (TypeError, ValueError):
+            continue
+        txp = bx0 + (bx1 - bx0) * tf
+        d.line((txp, bary + 14, txp, bary + 24), fill=line, width=2)
+        stext(d, (txp, bary + 40), str(tk.get("label", "")), F(MONO, 16), dim, 1, "mm")
+    stext(d, (rx1, bary), str(bar.get("value_text", "--")), F(MONOB, 34), ink, 2, "rm")
+    reveals.append(_rev(rx0 - 4, bary - 20, rx1 - rx0 + 10, 76, 1150, 260, 1))
+
+    # ---- Bottom: 24h attic temperature chart ------------------------------
+    sp = Wd.get("attic_spark") or {}
+    gx0, gx1 = 150, 1850
+    gy0, gy1 = 800, 975
+    stext(d, (70, 772), "ALE'S OFFICE TEMP  -  24H", F(MONO, 22), dim, 3, "lm")
+    last = (sp.get("last") or {}).get("text")
+    if last:
+        stext(d, (1850, 772), "NOW " + str(last).replace("\u00b0", " "), F(MONO, 22),
+              _a1_col(P, (sp.get("last") or {}).get("color")), 3, "rm")
+    yobj = sp.get("y") or {}
+    ymin = float(yobj.get("min", 60))
+    ymax = float(yobj.get("max", 80))
+    if ymax <= ymin:
+        ymax = ymin + 1
+
+    def Y(v: float) -> float:
+        v = max(ymin, min(ymax, v))
+        return gy1 - (v - ymin) / (ymax - ymin) * (gy1 - gy0)
+
+    for k in range(3):
+        yy = gy0 + (gy1 - gy0) * k / 2
+        d.line((gx0, yy, gx1, yy), fill=line if k == 2 else P["edge"], width=2 if k == 2 else 1)
+        stext(d, (gx0 - 16, yy), f"{ymax - (ymax - ymin) * k / 2:.1f}", F(MONO, 18), dim, 1, "rm")
+    d.line((gx0, gy0, gx0, gy1), fill=line, width=2)
+    for ln in sp.get("lines") or []:
+        try:
+            ly = float(ln.get("y"))
+        except (TypeError, ValueError):
+            continue
+        if not (ymin <= ly <= ymax):
+            continue
+        yy = Y(ly)
+        xx = gx0
+        while xx < gx1:
+            d.line((xx, yy, min(xx + 14, gx1), yy), fill="#f3c6ff", width=3)
+            xx += 26
+        lbl = str(ln.get("label") or "")
+        if lbl:
+            # Right end of the chart: the left end carries the -24h trace.
+            ly_lbl = yy - 16 if yy - 16 - 10 > gy0 else yy + 16
+            stext(d, (gx1 - 12, ly_lbl), lbl, F(MONO, 18), "#f3c6ff", 2, "rm")
+    vals = ((sp.get("series") or {}).get("v")) or []
+    n = len(vals)
+    if n > 1:
+        prev = None
+        for i, v in enumerate(vals):
+            if not isinstance(v, (int, float)):
+                prev = None
+                continue
+            px = gx0 + i / (n - 1) * (gx1 - gx0)
+            py = Y(float(v))
+            if prev is not None:
+                d.line((prev[0], prev[1], px, py), fill=ink, width=3)
+            prev = (px, py)
+    labels = ((sp.get("axis") or {}).get("labels")) or []
+    for i, lab in enumerate(labels):
+        if len(labels) < 2:
+            break
+        px = gx0 + i / (len(labels) - 1) * (gx1 - gx0)
+        d.line((px, gy1, px, gy1 + 8), fill=line, width=2)
+        anch = "lm" if i == 0 else ("rm" if i == len(labels) - 1 else "mm")
+        stext(d, (px, gy1 + 26), str(lab).upper(), F(MONO, 18), dim, 1, anch)
+    reveals.append(_rev(60, 756, 1800, 262, 1300, 520, 1))
+
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (960, 1050), ft, F(MONO, 18), dim, 2, "mm")
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
 # Public entry point + cache
 # =========================================================================
-HAL_PAGES = {"d1", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1"}
+HAL_PAGES = {"d1", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1"}
 
 # Cache rendered fg zlib bytes by (client_id, page_id) -> (raw_sig, hal_widgets, zbytes)
 _fg_cache: dict[tuple[str, str], tuple[str, list[dict], bytes]] = {}
@@ -1170,6 +1373,8 @@ def render_hal_page(
         img, pal, reveals, blinks = _render_cam(page_id, widgets, tz_name)
     elif page_id == "n1":
         img, pal, reveals, blinks = _render_n1(widgets, tz_name)
+    elif page_id == "a1":
+        img, pal, reveals, blinks = _render_a1(widgets, tz_name)
     else:
         return widgets, None
 
@@ -1235,11 +1440,11 @@ def get_background_png(pal: str) -> bytes:
 
 def palette_for_page(page_id: str) -> str:
     return {"d1": "teal", "g1": "blue", "g2": "blue", "g3": "royal", "t1": "mauve",
-            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red"}.get(page_id, "teal")
+            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red", "a1": "blue"}.get(page_id, "teal")
 
 
 def _fallback_page(page_id: str, client_id: str, tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
-    """HAL-styled placeholder for views that have no HAL 9000 rendering (a1, h1, ...)."""
+    """HAL-styled placeholder for views that have no HAL 9000 rendering (h1, ...)."""
     pal = "blue"
     P = PAL[pal]
     img = get_background_img(pal).copy()
@@ -1282,6 +1487,8 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
         img, pal, reveals, blinks = _render_cam(page_id, widgets, tz_name)
     elif page_id == "n1":
         img, pal, reveals, blinks = _render_n1(widgets, tz_name)
+    elif page_id == "a1":
+        img, pal, reveals, blinks = _render_a1(widgets, tz_name)
     else:
         img, pal, reveals, blinks = _fallback_page(page_id, client_id, tz_name)
 

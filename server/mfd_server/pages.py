@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 import dataclasses
 from dataclasses import dataclass
@@ -1099,6 +1100,54 @@ def build_page_t1(
     return "TRELLO TASKS", widgets
 
 
+def _a1_onoff(store: HAStore, eid: str) -> str | None:
+    st = store.get(eid)
+    if st is None or st.state in ("unknown", "unavailable", "none", ""):
+        return None
+    return st.state
+
+
+def _a1_status_annunciator(wid: str, rect: list[int], label: str, state: str | None,
+                          on_text: str, off_text: str, on_color: str, now: int) -> dict:
+    if state is None:
+        txt, st, col = "UNKNOWN", "off", "amber"
+    elif state == "on":
+        txt, st, col = on_text, "on", on_color
+    else:
+        txt, st, col = off_text, "off", "gray"
+    return {
+        "id": wid, "type": "annunciator", "rect": rect,
+        "text": label, "text2": txt, "state": st, "color": col,
+        "flash": False, "ts": now, "stale_after_s": 900, "stale": state is None,
+    }
+
+
+def _a1_reading(wid: str, rect: list[int], title: str, val: float | None, unit: str,
+               color: str, now: int, stale_ha: bool, sub: str | None = None,
+               sub_color: str = "cyan", fmt: str = "{:.1f}") -> dict:
+    w = {
+        "id": wid, "type": "value", "rect": rect,
+        "frame": True, "title": title,
+        "value": fmt.format(val) if val is not None else "--",
+        "unit": unit, "size": "value", "color": color,
+        "ts": now, "stale_after_s": 900, "stale": stale_ha or val is None,
+    }
+    if sub:
+        w["sub"] = sub
+        w["sub_color"] = sub_color
+    return w
+
+
+def _a1_rh_color(rh: float | None) -> str:
+    if rh is None:
+        return "gray"
+    if rh < 25.0 or rh > 65.0:
+        return "red"
+    if rh < 30.0 or rh > 60.0:
+        return "amber"
+    return "green"
+
+
 def build_page_a1(
     store: HAStore,
     client_id: str,
@@ -1109,14 +1158,39 @@ def build_page_a1(
     page_i: int = 1,
     page_n: int = 1,
 ) -> tuple[str, list[dict]]:
-    """Build A1: Ale's Office Comfort page (48x27 grid, 1920x1080)."""
+    """Build A1: Ale's Office Comfort page (48x27 grid, 1920x1080).
+
+    Dec 22, 2026: rebuilt. The old v0.2 builder emitted legacy field names
+    (value widgets used "val", the sparkline used "points", the bar used
+    "label"/"val"/"color"), which neither the Pi client v0.4.x nor the browser
+    viewer read, so every reading rendered as "--" and the chart was empty.
+    Now uses the current schema ("value", "series"."v", "text"/"value_text"/
+    "fill") and the richer v0.1 comfort layout.
+    """
     now = int(time.time())
     attic_t = store.get_float("sensor.wn1820b_temperature_3")
     attic_rh = store.get_float("sensor.wn1820b_humidity_3")
+    attic_dp = store.get_float("sensor.wn1820b_dewpoint_3")
     target = store.get_float("sensor.hvac_target_ale_s_office")
-    house_avg = store.get_float("sensor.hvac_house_temperature") or store.get_float("sensor.avg_home_temp")
+    house_avg = store.get_float("sensor.hvac_house_temperature")
+    if house_avg is None:
+        house_avg = store.get_float("sensor.avg_home_temp")
     bsmt = store.get_float("sensor.wn1820b_temperature_8")
+    nest = store.get("climate.living_room")
+    nest_set = None
+    nest_action = None
+    if nest is not None and nest.state not in ("unknown", "unavailable"):
+        try:
+            nest_set = float(nest.attributes.get("temperature"))
+        except (TypeError, ValueError):
+            nest_set = None
+        nest_action = str(nest.attributes.get("hvac_action") or nest.state or "").upper() or None
     stale_ha = not store.connected
+    ts = store.last_event_ts or now
+
+    delta = (attic_t - target) if (attic_t is not None and target is not None) else None
+    tcol = _temp_color(attic_t, target)
+    trend = store.trend_30m("sensor.wn1820b_temperature_3")
 
     widgets: list[dict] = [
         {
@@ -1130,88 +1204,109 @@ def build_page_a1(
             "stale_after_s": 600,
             "stale": False,
         },
+        _alarm_annunciator(store, "a1_alarm", [0, 2, 12, 3], now),
+        _doors_annunciator(store, "a1_doors", [12, 2, 12, 3], now),
+        _a1_status_annunciator("a1_furnace", [24, 2, 12, 3], "FURNACE",
+                              _a1_onoff(store, "binary_sensor.hvac_furnace_heating"),
+                              "HEATING", "OFF", "amber", ts),
+        _a1_status_annunciator("a1_blower", [36, 2, 12, 3], "BLOWER",
+                              _a1_onoff(store, "binary_sensor.hvac_blower_running"),
+                              "ON", "OFF", "green", ts),
         {
             "id": "temp_hero",
             "type": "value",
-            "rect": [1, 3, 21, 10],
-            "label": "ATTIC TEMP",
-            "val": f"{attic_t:.1f}" if attic_t is not None else "--",
-            "unit": "°F",
-            "size": "giant",
-            "color": _temp_color(attic_t, target),
-            "trend": store.trend_30m("sensor.wn1820b_temperature_3"),
-            "sub": f"TARGET {target:.1f}°F" if target is not None else "NO TARGET",
-            "ts": store.last_event_ts or now,
+            "rect": [0, 5, 24, 8],
+            "frame": True,
+            "title": "ATTIC / ALE'S OFFICE",
+            "value": f"{attic_t:.1f}" if attic_t is not None else "--",
+            "unit": "\u00b0F",
+            "size": "hero",
+            "color": tcol,
+            "trend": trend or "flat",
+            "sub": f"DELTA {delta:+.1f}\u00b0F" if delta is not None else "NO TARGET",
+            "sub_color": tcol,
+            "ts": ts,
             "stale_after_s": 900,
             "stale": stale_ha or attic_t is None,
         },
-        {
-            "id": "rh_bar",
-            "type": "bar",
-            "rect": [23, 3, 24, 5],
-            "label": "HUMIDITY",
-            "val": attic_rh,
-            "min": 0,
-            "max": 100,
-            "unit": "%",
-            "target": 45,
-            "color": "cyan",
-            "ts": store.last_event_ts or now,
-            "stale_after_s": 900,
-            "stale": stale_ha or attic_rh is None,
-        },
-        {
-            "id": "house_avg",
-            "type": "value",
-            "rect": [23, 8, 12, 5],
-            "label": "HOUSE AVG",
-            "val": f"{house_avg:.1f}" if house_avg is not None else "--",
-            "unit": "°F",
-            "size": "value",
-            "color": "white",
-            "ts": store.last_event_ts or now,
-            "stale_after_s": 900,
-            "stale": stale_ha or house_avg is None,
-        },
-        {
-            "id": "bsmt_val",
-            "type": "value",
-            "rect": [35, 8, 12, 5],
-            "label": "BASEMENT",
-            "val": f"{bsmt:.1f}" if bsmt is not None else "--",
-            "unit": "°F",
-            "size": "value",
-            "color": "amber" if (bsmt is not None and bsmt >= 82.0) else "green",
-            "ts": store.last_event_ts or now,
-            "stale_after_s": 900,
-            "stale": stale_ha or bsmt is None,
-        },
-        _alarm_annunciator(store, "a1_alarm", [1, 14, 15, 4], now),
-        _doors_annunciator(store, "a1_doors", [17, 14, 15, 4], now),
+        _a1_reading("a1_target", [24, 5, 12, 4], "TARGET", target, "\u00b0F", "magenta", ts, stale_ha),
+        _a1_reading("a1_rh", [36, 5, 12, 4], "HUMIDITY", attic_rh, "%", _a1_rh_color(attic_rh),
+                    ts, stale_ha, fmt="{:.0f}"),
+        _a1_reading("a1_house", [24, 9, 12, 4], "HOUSE AVG", house_avg, "\u00b0F", "white", ts, stale_ha,
+                    sub=(f"ATTIC {attic_t - house_avg:+.1f}\u00b0F"
+                         if attic_t is not None and house_avg is not None else None),
+                    sub_color="cyan"),
+        _a1_reading("a1_nest", [36, 9, 12, 4], "NEST SET", nest_set, "\u00b0F", "magenta", ts, stale_ha,
+                    sub=(f"NEST {nest_action}" if nest_action else None), sub_color="cyan", fmt="{:.0f}"),
     ]
 
-    ser = store.history.get("sensor.wn1820b_temperature_3")
-    pts = ser.values if ser else []
+    # Attic humidity bar with comfort bands and a dew point note.
+    rh_txt = f"{attic_rh:.0f}%" if attic_rh is not None else "--"
     widgets.append({
+        "id": "rh_bar",
+        "type": "bar",
+        "rect": [0, 13, 36, 3],
+        "text": "ATTIC RH",
+        "value": attic_rh if attic_rh is not None else 0,
+        "value_text": rh_txt,
+        "min": 0,
+        "max": 100,
+        "fill": _a1_rh_color(attic_rh) if attic_rh is not None else "gray",
+        "bands": [
+            {"from": 0, "to": 30, "color": "amber"},
+            {"from": 30, "to": 60, "color": "green"},
+            {"from": 60, "to": 100, "color": "red"},
+        ],
+        "ticks": [{"at": v, "label": str(v)} for v in (30, 50, 70)],
+        "ts": ts,
+        "stale_after_s": 900,
+        "stale": stale_ha or attic_rh is None,
+    })
+    widgets.append(_a1_reading("a1_dew", [36, 13, 12, 3], "DEW POINT", attic_dp, "\u00b0F", "cyan", ts, stale_ha))
+
+    # 24h attic temperature chart, auto-scaled to the data and the target.
+    ser = store.history.get("sensor.wn1820b_temperature_3")
+    pts = [round(v, 1) if v is not None else None for v in (ser.values if ser else [])]
+    nums = [v for v in pts if v is not None]
+    if attic_t is not None:
+        nums = nums + [attic_t]
+    lo_src = list(nums) + ([target] if target is not None else [])
+    if lo_src:
+        ymin = math.floor(min(lo_src) - 1.0)
+        ymax = math.ceil(max(lo_src) + 1.0)
+        if ymax - ymin < 4:
+            mid = (ymax + ymin) / 2.0
+            ymin, ymax = math.floor(mid - 2), math.ceil(mid + 2)
+    else:
+        ymin, ymax = 60, 80
+    lines = []
+    if target is not None:
+        lines.append({"y": target, "color": "magenta", "dash": True, "label": f"TGT {target:.1f}"})
+    spark = {
         "id": "attic_spark",
         "type": "sparkline",
-        "rect": [1, 18, 46, 7],
-        "title": "ATTIC 24H TEMPERATURE",
-        "points": pts,
-        "unit": "°F",
-        "color": "cyan",
-        "target": target,
+        "rect": [0, 16, 48, 9],
+        "frame": True,
+        "title": "ALE'S OFFICE TEMP - 24H",
+        "series": {"v": pts},
+        "y": {"min": ymin, "max": ymax},
+        "lines": lines,
+        "axis": {"labels": ["-24h", "-18h", "-12h", "-6h", "now"]},
+        "color": "white",
         "ts": store.last_history_ts or now,
         "stale_after_s": 1800,
-        "stale": not pts,
-    })
+        "stale": not nums,
+    }
+    if attic_t is not None:
+        spark["last"] = {"text": f"{attic_t:.1f}\u00b0F", "color": tcol}
+    widgets.append(spark)
 
     widgets.append({
         "id": "ftr",
         "type": "footer",
         "rect": [0, 25, 48, 2],
         "chips": _footer_chips(store, now, cameras, cal, trello),
-        "right": f"mfd v0.2 a1 · {_tz_short(tz_name)}",
+        "right": f"mfd a1 \u00b7 {_tz_short(tz_name)}",
         "ts": now,
         "stale_after_s": 600,
         "stale": False,
