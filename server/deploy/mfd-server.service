@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=mfd
+User=buford
 WorkingDirectory=/opt/mfd-server
 EnvironmentFile=/etc/mfd-server/env
 ExecStart=/opt/mfd-server/.venv/bin/python -m mfd_server
