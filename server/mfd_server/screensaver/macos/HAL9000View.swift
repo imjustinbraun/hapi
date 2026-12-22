@@ -343,6 +343,79 @@ private final class PageStore {
 
 }
 
+// MARK: - Cross-process slot claims (shared caches folder)
+
+private enum CrossProcessSlots {
+    struct Claim: Codable {
+        var token: String
+        var slot: Int
+        var pid: Int32
+        var ts: Double
+    }
+
+    static let staleAfter: Double = 20
+
+    static var fileURL: URL? {
+        guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let d = base.appendingPathComponent("HAL9000Screensaver", isDirectory: true)
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d.appendingPathComponent("slots.json")
+    }
+
+    static func pidAlive(_ pid: Int32) -> Bool {
+        if pid == ProcessInfo.processInfo.processIdentifier { return true }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    static func load(_ url: URL) -> [Claim] {
+        guard let d = try? Data(contentsOf: url),
+              let c = try? JSONDecoder().decode([Claim].self, from: d) else { return [] }
+        let now = Date().timeIntervalSince1970
+        return c.filter { now - $0.ts < staleAfter && pidAlive($0.pid) }
+    }
+
+    /// Returns the slot held by this token, claiming one if needed. Refreshes ts.
+    static func claim(token: String, slotCount: Int, preferred: Int, avoid: Set<Int>) -> Int? {
+        guard slotCount > 1, let url = fileURL else { return nil }
+        let fd = open(url.path + ".lock", O_CREAT | O_RDWR, 0o644)
+        if fd >= 0 { flock(fd, LOCK_EX) }
+        defer {
+            if fd >= 0 { flock(fd, LOCK_UN); close(fd) }
+        }
+        var claims = load(url)
+        let now = Date().timeIntervalSince1970
+        var slot: Int
+        if let i = claims.firstIndex(where: { $0.token == token }) {
+            slot = claims[i].slot
+            claims[i].ts = now
+            if slot >= slotCount { slot = slotCount - 1; claims[i].slot = slot }
+        } else {
+            let used = Set(claims.map { $0.slot }).union(avoid)
+            if !used.contains(preferred) {
+                slot = preferred
+            } else if let f = (0..<slotCount).first(where: { !used.contains($0) }) {
+                slot = f
+            } else {
+                slot = preferred
+            }
+            claims.append(Claim(token: token, slot: slot, pid: ProcessInfo.processInfo.processIdentifier, ts: now))
+        }
+        if let d = try? JSONEncoder().encode(claims) { try? d.write(to: url, options: .atomic) }
+        return slot
+    }
+
+    static func release(token: String) {
+        guard let url = fileURL else { return }
+        var claims = load(url)
+        let before = claims.count
+        claims.removeAll { $0.token == token }
+        if claims.count != before, let d = try? JSONEncoder().encode(claims) {
+            try? d.write(to: url, options: .atomic)
+        }
+    }
+}
+
 // MARK: - View
 
 @objc(HAL9000View)
@@ -382,6 +455,37 @@ final class HAL9000View: ScreenSaverView {
 
     // Non-flipped (bottom-left origin). Page coordinates are converted explicitly
     // in destRect(...), so nothing depends on a flipped context.
+
+    // MARK: unresolved-view registry (fallback when the host hides window geometry)
+
+    fileprivate static var liveViews: [HAL9000View] = []
+    private static var nextSeq = 0
+    fileprivate var seq = -1
+    fileprivate var registeredAt: Double = 0
+    fileprivate var unresolvedExternal = false
+    private var resolveRetryScheduled = false
+    private var windowDiag = ""
+
+    private func registerSelf() {
+        if isPreview { return }
+        if seq < 0 {
+            seq = HAL9000View.nextSeq
+            HAL9000View.nextSeq += 1
+            registeredAt = nowSeconds()
+        }
+        if !HAL9000View.liveViews.contains(where: { $0 === self }) {
+            HAL9000View.liveViews.append(self)
+        }
+    }
+
+    private func unregisterSelf() {
+        HAL9000View.liveViews.removeAll { $0 === self }
+    }
+
+    /// Views in this process that are still unresolved external views.
+    fileprivate static func unresolvedPeers() -> [HAL9000View] {
+        return liveViews.filter { $0.unresolvedExternal && !$0.isPreview }
+    }
 
     // MARK: display detection
 
@@ -438,21 +542,96 @@ final class HAL9000View: ScreenSaverView {
         return out
     }
 
-    /// Which display is this view on? Returns nil while that cannot be determined yet.
-    private func currentDisplay(_ displays: [DisplayInfo]) -> CGDirectDisplayID? {
-        guard let win = window else { return nil }
-        if let scr = win.screen, let id = displayID(of: scr) { return id }
-        // Window exists but reports no screen: locate it by its frame.
-        let wf = win.frame
-        let center = NSPoint(x: wf.midX, y: wf.midY)
-        if let d = displays.first(where: { $0.frame.contains(center) }) { return d.id }
+    private func screenID(_ scr: NSScreen?) -> CGDirectDisplayID? {
+        guard let scr = scr else { return nil }
+        return displayID(of: scr)
+    }
+
+    /// Display whose AppKit frame contains / overlaps most of an AppKit rect.
+    private func displayForAppKitRect(_ r: NSRect, _ displays: [DisplayInfo]) -> CGDirectDisplayID? {
+        if r.width < 1 || r.height < 1 { return nil }
+        let c = NSPoint(x: r.midX, y: r.midY)
+        if let d = displays.first(where: { $0.frame.contains(c) }) { return d.id }
         var best: (CGDirectDisplayID, CGFloat)? = nil
         for d in displays {
-            let i = d.frame.intersection(wf)
+            let i = d.frame.intersection(r)
             let a = i.isNull ? 0 : i.width * i.height
             if a > 0 && (best == nil || a > best!.1) { best = (d.id, a) }
         }
         return best?.0
+    }
+
+    /// Display whose Quartz bounds contain the center of a Quartz rect.
+    private func displayForQuartzRect(_ r: CGRect) -> CGDirectDisplayID? {
+        if r.width < 1 || r.height < 1 { return nil }
+        let c = CGPoint(x: r.midX, y: r.midY)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return nil }
+        for id in ids.prefix(Int(count)) where CGDisplayBounds(id).contains(c) { return id }
+        return nil
+    }
+
+    private func windowServerBounds(_ win: NSWindow) -> CGRect? {
+        let n = win.windowNumber
+        if n <= 0 { return nil }
+        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(n)) as? [[String: Any]],
+              let info = list.first,
+              let bdict = info[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: bdict as CFDictionary) else { return nil }
+        return r
+    }
+
+    /// Which display is this view on? Returns nil when that cannot be determined.
+    /// Order: window.screen, window.frame / view rect in AppKit coords vs NSScreen
+    /// frames (AppKit coords), window server bounds in Quartz coords vs CGDisplayBounds.
+    private func currentDisplay() -> (CGDirectDisplayID?, String) {
+        var win = window
+        if win == nil {
+            var v: NSView? = superview
+            while let cur = v {
+                if let w = cur.window { win = w; break }
+                v = cur.superview
+            }
+        }
+        guard let w = win else {
+            windowDiag = "win=nil&pid=\(ProcessInfo.processInfo.processIdentifier)"
+            return (nil, "nowindow")
+        }
+        let wf = w.frame
+        let wsID = screenID(w.screen)
+        windowDiag = "win=1&wf=\(Int(wf.origin.x)),\(Int(wf.origin.y)):\(Int(wf.width))x\(Int(wf.height))"
+            + "&ws=\(wsID.map { String($0) } ?? "nil")&wn=\(w.windowNumber)"
+            + "&pid=\(ProcessInfo.processInfo.processIdentifier)"
+
+        if let id = wsID { return (id, "ws") }
+
+        // AppKit frames of NSScreen, never mixed with Quartz coordinates.
+        var appkit: [DisplayInfo] = []
+        for sc in NSScreen.screens {
+            guard let id = displayID(of: sc) else { continue }
+            appkit.append(DisplayInfo(id: id, frame: sc.frame, pixels: sc.frame.size,
+                                      builtin: CGDisplayIsBuiltin(id) != 0))
+        }
+        let onScreen = convert(bounds, to: nil)
+        let globalView = NSRect(x: wf.origin.x + onScreen.origin.x, y: wf.origin.y + onScreen.origin.y,
+                                width: onScreen.width, height: onScreen.height)
+        // A window whose frame is display-local (origin 0,0 on every screen) cannot be
+        // located this way; only trust frames that are not at the global origin, or that
+        // sit on the main display which is the only one at (0,0).
+        let localOrigin = abs(wf.origin.x) < 0.5 && abs(wf.origin.y) < 0.5
+        if !localOrigin {
+            if let id = displayForAppKitRect(globalView, appkit) { return (id, "vf") }
+            if let id = displayForAppKitRect(wf, appkit) { return (id, "wf") }
+        }
+
+        if let qb = windowServerBounds(w) {
+            windowDiag += "&qb=\(Int(qb.origin.x)),\(Int(qb.origin.y)):\(Int(qb.width))x\(Int(qb.height))"
+            let qLocal = abs(qb.origin.x) < 0.5 && abs(qb.origin.y) < 0.5
+            if !qLocal, let id = displayForQuartzRect(qb) { return (id, "cg") }
+        }
+        return (nil, "unlocated")
     }
 
     private func bayNames() -> [String] {
@@ -466,7 +645,9 @@ final class HAL9000View: ScreenSaverView {
         }
         var displays = activeDisplays()
         if displays.isEmpty { displays = appKitDisplays() }
-        let did = currentDisplay(displays)
+        registerSelf()
+        let (did, how) = currentDisplay()
+        unresolvedExternal = false
         let list = displays.map { d in
             String(format: "%u@%d,%d:%dx%d%@", d.id, Int(d.frame.origin.x), Int(d.frame.origin.y),
                    Int(d.pixels.width), Int(d.pixels.height), d.builtin ? "b" : "")
@@ -477,11 +658,20 @@ final class HAL9000View: ScreenSaverView {
             // now and re-resolve in viewDidMoveToWindow / startAnimation / screen changes.
             let s = bounds.size
             let guess = (s.height > 0 && s.width / s.height < 1.68) ? "laptop" : "left"
-            debugInfo = "screen=unknown&guess=\(guess)&disp=\(list)"
-            return [guess]
+            var chosen = guess
+            var howAssigned = "guess"
+            if guess != "laptop" {
+                unresolvedExternal = true
+                chosen = assignUnresolvedExternal(displays)
+                howAssigned = "slot"
+                scheduleResolveRetry()
+            }
+            debugInfo = "screen=unknown&guess=\(chosen)&how=\(howAssigned)&\(windowDiag)&peers=\(HAL9000View.unresolvedPeers().count)&disp=\(list)"
+            return [chosen]
         }
+        CrossProcessSlots.release(token: myToken())
         let me = displays.first(where: { $0.id == id })
-        debugInfo = "screen=\(id)&x=\(Int(me?.frame.origin.x ?? 0))&y=\(Int(me?.frame.origin.y ?? 0))"
+        debugInfo = "how=\(how)&\(windowDiag)&screen=\(id)&x=\(Int(me?.frame.origin.x ?? 0))&y=\(Int(me?.frame.origin.y ?? 0))"
             + "&builtin=\((me?.builtin ?? false) ? 1 : 0)&disp=\(list)"
         if let m = me, m.builtin { return ["laptop"] }
         if me == nil && CGDisplayIsBuiltin(id) != 0 { return ["laptop"] }
@@ -497,6 +687,65 @@ final class HAL9000View: ScreenSaverView {
             return idx == 0 ? ["left"] : ["right"]
         }
         return ["left"]
+    }
+
+    /// Assigns external bays to views whose display is unknown. Peers in this process
+    /// are ordered by registration; claims are also written to a shared file in the
+    /// caches folder so separate screensaver processes get different bays too.
+    private func assignUnresolvedExternal(_ displays: [DisplayInfo]) -> String {
+        var externals = displays.filter { !$0.builtin && !$0.isUltrawide }
+        externals.sort { a, b in
+            if a.frame.origin.x != b.frame.origin.x { return a.frame.origin.x < b.frame.origin.x }
+            if a.frame.origin.y != b.frame.origin.y { return a.frame.origin.y < b.frame.origin.y }
+            return a.id < b.id
+        }
+        let slotCount = max(externals.count, 1)
+        func bayForSlot(_ i: Int) -> String {
+            if slotCount <= 1 { return "left" }
+            return i <= 0 ? "left" : "right"
+        }
+
+        var takenSlots = Set<Int>()
+        for v in HAL9000View.liveViews where v !== self && !v.isPreview && !v.unresolvedExternal {
+            if v.baySig == "left" { takenSlots.insert(0) }
+            if v.baySig == "right" { takenSlots.insert(slotCount - 1) }
+        }
+
+        var peers = HAL9000View.unresolvedPeers().filter { $0 !== self }
+        peers.append(self)
+        peers.sort { a, b in
+            if a.registeredAt != b.registeredAt { return a.registeredAt < b.registeredAt }
+            return a.seq < b.seq
+        }
+        let myIndex = peers.firstIndex(where: { $0 === self }) ?? 0
+        var free: [Int] = (0..<slotCount).filter { !takenSlots.contains($0) }
+        if free.isEmpty { free = Array(0..<slotCount) }
+        let slot = free[min(myIndex, free.count - 1)]
+
+        if let claimed = CrossProcessSlots.claim(token: myToken(), slotCount: slotCount,
+                                                 preferred: slot, avoid: takenSlots) {
+            return bayForSlot(claimed)
+        }
+        return bayForSlot(slot)
+    }
+
+    private func myToken() -> String {
+        return "\(ProcessInfo.processInfo.processIdentifier)-\(seq)"
+    }
+
+    /// window?.screen can become available shortly after the view is created; re-check
+    /// during the first seconds.
+    private func scheduleResolveRetry() {
+        if resolveRetryScheduled { return }
+        resolveRetryScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self = self else { return }
+            self.resolveRetryScheduled = false
+            self.layoutBays()
+            if self.unresolvedExternal && nowSeconds() - self.registeredAt < 10 {
+                self.scheduleResolveRetry()
+            }
+        }
     }
 
     private func layoutBays() {
@@ -544,6 +793,12 @@ final class HAL9000View: ScreenSaverView {
         }
     }
 
+    override func layout() {
+        super.layout()
+        observeScreenChanges()
+        layoutBays()
+    }
+
     override func startAnimation() {
         super.startAnimation()
         running = true
@@ -557,7 +812,13 @@ final class HAL9000View: ScreenSaverView {
     override func stopAnimation() {
         running = false
         generation += 1
+        unregisterSelf()
+        CrossProcessSlots.release(token: myToken())
         super.stopAnimation()
+    }
+
+    deinit {
+        HAL9000View.liveViews.removeAll { $0 === self }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -595,7 +856,7 @@ final class HAL9000View: ScreenSaverView {
         configLoading = true
         layoutBays()
         let gen = generation
-        var q = "?v=1.1.1&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
+        var q = "?v=1.1.2&bay=" + baySig + "&preview=" + (isPreview ? "1" : "0")
             + "&w=" + String(Int(bounds.width)) + "&h=" + String(Int(bounds.height))
         if !debugInfo.isEmpty { q += "&" + debugInfo }
         let allowed = CharacterSet.urlQueryAllowed.subtracting(CharacterSet(charactersIn: ";@,"))
