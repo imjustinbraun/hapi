@@ -68,6 +68,19 @@ CO2_WARNING_PPM = 2000.0       # "CO2 beyond safe": sustained at or above this
 CO2_CLEAR_PPM = 1800.0
 FREEZE_F = 32.0
 
+# Sunroom fireplace left on (Dec 22, 2026, Justin: "if it's in the 70's it's been left
+# on ... N1 level 2 telling me to turn it off"). Level 2 CAUT, HOME, FOR JUSTIN, listed
+# from 20:30 until 06:00 local while the sunroom is >= 70.0 F, unless it is a warm
+# night outside (outdoor >= 65 F, or outdoor unavailable while the HVAC season is Summer).
+SUNROOM_TEMP = "sensor.wn1820b_indoor_temperature"   # same sunroom sensor as H1
+OUTDOOR_TEMPS = ("sensor.hvac_outdoor_temperature", "sensor.michigan_city_temperature")
+HVAC_CONTROLLER = "sensor.hvac_controller"           # attributes.season: Winter / Summer / ...
+SUNROOM_FIREPLACE_F = 70.0
+SUNROOM_WARM_OUTDOOR_F = 65.0
+SUNROOM_WINDOW_START = (20, 30)
+SUNROOM_WINDOW_END = (6, 0)
+SUNROOM_FIREPLACE_KEY = "sunroom_fireplace"
+
 CAMERAS = {"driveway": "DRIVEWAY", "back_deck": "BACK DECK"}
 
 # Level 3 candidates from the Protect cameras: sound of a smoke / CO alarm, glass break.
@@ -671,6 +684,44 @@ _offline_since: dict[str, float] = {}
 _co2_warned = False
 
 
+def sunroom_fireplace_item(store, now: float, tz: ZoneInfo) -> "Item | None":
+    """Level 2 alert when the sunroom is in the 70s (fireplace left on) after 8:30 PM.
+
+    Listed when ALL of these hold:
+    - local time is 20:30-23:59 or 00:00-05:59 (clears at 06:00);
+    - sunroom temperature (sensor.wn1820b_indoor_temperature) >= 70.0 F (clears below 70.0);
+    - it is not a warm night: outdoor temperature < 65 F. If the outdoor temperature is
+      unavailable, the alert is suppressed only when the HVAC season is Summer
+      (fails open, i.e. alerts, in Winter / Shoulder / unknown season).
+    Stable key SUNROOM_FIREPLACE_KEY: Silence / Dismiss apply to it, and once the
+    condition clears (daytime or sunroom cooled) a later night counts as a new occurrence.
+    """
+    if store is None:
+        return None
+    lt = datetime.fromtimestamp(now, tz)
+    hm = (lt.hour, lt.minute)
+    if not (hm >= SUNROOM_WINDOW_START or hm < SUNROOM_WINDOW_END):
+        return None
+    temp = store.get_float(SUNROOM_TEMP)
+    if temp is None or temp < SUNROOM_FIREPLACE_F:
+        return None
+    outdoor = None
+    for eid in OUTDOOR_TEMPS:
+        outdoor = store.get_float(eid)
+        if outdoor is not None:
+            break
+    if outdoor is not None:
+        if outdoor >= SUNROOM_WARM_OUTDOOR_F:
+            return None
+    else:
+        ctrl = _state(store, HVAC_CONTROLLER)
+        season = str(((ctrl.attributes or {}).get("season") if ctrl is not None else "") or "").strip().lower()
+        if season == "summer":
+            return None
+    return Item(SUNROOM_FIREPLACE_KEY, 2, f"SUNROOM {temp:.1f}F - TURN OFF FIREPLACE", "JUSTIN",
+                "AFTER 8:30 PM", now, "ha", category="HOME")
+
+
 def collect(store, cal, trello, tz_name: str, now: float | None = None,
             history: EventHistory | None = None) -> list[Item]:
     global _co2_warned, _last_collect_ts
@@ -779,6 +830,11 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
             items.append(Item(f"wx_snow:{day}", 2, f"WEATHER: {cond.replace('-', ' ').upper()} FORECAST {label}", "HOME", when, dt.timestamp(), "weather"))
         elif isinstance(low, (int, float)) and low <= FREEZE_F:
             items.append(Item(f"wx_freeze:{day}", 2, f"WEATHER: FREEZE EXPECTED {label}", "HOME", when, dt.timestamp(), "weather"))
+
+    # Sunroom fireplace left on (Dec 22, 2026, Justin)
+    fp = sunroom_fireplace_item(store, now, tz)
+    if fp is not None:
+        items.append(fp)
 
     # ---- Trello
     if trello is not None and getattr(trello, "configured", False):
