@@ -874,7 +874,7 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
                 if not _matches_calendar(c.name, summaries):
                     items.append(Item(key, 1, f"UNSCHEDULED: {name}", who, c.list_name.upper(), now + idx, "trello", labels=clabels))
             elif not _matches_calendar(c.name, summaries):
-                items.append(Item(key, 1, f"NOT ON CALENDAR: {name}", who, "DUE " + due_txt, dt.timestamp(), "trello", labels=clabels))
+                items.append(Item(key, 1, f"UNSCHEDULED: {name}", who, "DUE " + due_txt, dt.timestamp(), "trello", labels=clabels))
 
     # ---- Camera detections (level 1)
     det_types = {"person": "PERSON DETECTED"}
