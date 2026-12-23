@@ -48,6 +48,8 @@ class MFDServer:
             history_refresh_s=config.history_refresh_s,
             on_change=self.schedule_broadcast,
         )
+        from . import floorplan
+        floorplan.STORE = self.store
         self.store.tz_name = config.tz_name
         self.cal = CalendarStore(config.calendar_ics_urls, config.tz_name, snapshot_path=config.calendar_snapshot)
         self.trello = TrelloStore(config.trello_key, config.trello_token, config.trello_board_id,
@@ -515,6 +517,12 @@ class MFDServer:
         if not self._hal_authorized(request):
             return web.Response(status=403, text="forbidden")
         pal = request.match_info["palette"]
+        if pal == "black":
+            # Solid black background for the 767 EFIS floorplan image pages.
+            from . import floorplan
+            data = await asyncio.to_thread(floorplan.black_background_zlib)
+            return web.Response(body=data, content_type="application/octet-stream",
+                                headers={"Cache-Control": "public, max-age=3600"})
         from . import hal_renderer
         data = await asyncio.to_thread(hal_renderer.get_background_zlib, pal)
         return web.Response(body=data, content_type="application/octet-stream",
@@ -526,6 +534,17 @@ class MFDServer:
         cid = request.match_info["client_id"]
         pid = request.match_info["page_id"]
         from . import hal_renderer
+        from . import floorplan
+        if pid in floorplan.FLOORPLAN_PAGES:
+            from . import party_mode
+            try:
+                data, _h = await asyncio.to_thread(
+                    floorplan.render_zlib, pid, self.store, party_mode.is_enabled(), self.config.tz_name)
+            except Exception as exc:
+                log.warning("floorplan fg %s failed: %s", pid, exc)
+                return web.Response(status=503, text="floorplan unavailable")
+            return web.Response(body=data, content_type="application/octet-stream",
+                                headers={"Cache-Control": "no-store"})
         data = hal_renderer.get_cached_fg_zlib(cid, pid)
         if data is None:
             try:

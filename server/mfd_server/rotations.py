@@ -42,6 +42,8 @@ PAGE_NAMES: dict[str, str] = {
     "a1": "Ale's Office Comfort",
     "h1": "House Status",
     "n1": "Notifications",
+    "fp1": "Floorplan Environment (FP 01 / HAL LS 01)",
+    "fp2": "Floorplan Electrical & Perimeter (FP 02 / HAL PS 02)",
 }
 
 # The rowing preview slide is inserted automatically on Ale's office TV around

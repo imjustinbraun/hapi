@@ -1642,6 +1642,20 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
     Metadata: palette, hash, reveals, blinks, and for camera pages the video
     rectangle in pixels plus the camera stream id (never the RTSP URL).
     """
+    from . import floorplan as _fp
+    if page_id in _fp.FLOORPLAN_PAGES:
+        # Mac HAL 9000 screensavers always use the HAL look.
+        png, h = _fp.render_png(page_id, _fp.STORE, True, tz_name)
+        pal = "teal" if page_id == "fp1" else "royal"
+        meta = {"page_id": page_id, "palette": pal, "hash": h, "w": W, "h": H,
+                     "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 1, "dir": 1}],
+                     "blinks": [], "hal": True}
+        key = (client_id, page_id)
+        if len(_png_cache) >= PNG_CACHE_MAX and key not in _png_cache:
+            _png_cache.pop(next(iter(_png_cache)))
+        _png_cache[key] = (h, png, meta)
+        return png, meta
+
     sig = _widgets_sig(widgets, tz_name) + ("|fb" if page_id not in HAL_PAGES else "")
     key = (client_id, page_id)
     hit = _png_cache.get(key)

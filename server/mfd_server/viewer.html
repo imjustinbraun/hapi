@@ -1342,6 +1342,28 @@
     if (w.footer_right) drawText(f16, W - 24 - measureText(f16, w.footer_right), H - 31, w.footer_right, FOOT);
   }
 
+  // Server-rendered image pages (floorplans fp1/fp2): the PNG already contains the
+  // full 1920x1080 frame in the current look (767 EFIS, or HAL 9000 in Party Mode).
+  const fpImages = {};
+  function drawFloorplanImage(url) {
+    let entry = fpImages[url];
+    if (!entry) {
+      const img = new Image();
+      entry = fpImages[url] = { img: img, ok: false };
+      img.onload = () => { entry.ok = true; render(); };
+      img.onerror = () => { entry.failed = true; };
+      img.src = url;
+      const keys = Object.keys(fpImages);
+      if (keys.length > 8) delete fpImages[keys[0]];
+    }
+    if (entry.ok) {
+      ctx.drawImage(entry.img, 0, 0, W, H);
+    } else {
+      const f = nearestFace(32);
+      drawAligned(f, 0, Math.floor(H / 2 - f.cellH / 2), W, "center", "LOADING FLOORPLAN...", COLORS.cyan);
+    }
+  }
+
   function renderPage(pageMsg, alerts) {
     fillRect(0, 0, W, H, COLORS.black);
     if (!pageMsg) {
@@ -1351,6 +1373,12 @@
       return;
     }
     let videoWidget = null;
+    const halW = (pageMsg.widgets || []).find(w => w.type === "hal_page" && w.floorplan && w.png_url);
+    if (halW) {
+      drawFloorplanImage(halW.png_url);
+      syncVideoOverlay(null);
+      return;
+    }
     for (const w of (pageMsg.widgets || [])) {
       switch (w.type) {
         case "header":      drawHeader(w); break;

@@ -383,3 +383,20 @@ def setup_viewer(app: web.Application, server) -> None:
     app.router.add_get("/viewer/api/screens", handle_screens)
     app.router.add_get("/viewer/ws", handle_ws)
     app.router.add_get("/viewer/stream/mp4", handle_stream_mp4)
+
+    async def handle_floorplan_png(request: web.Request) -> web.Response:
+        pid = request.match_info["page_id"]
+        from . import floorplan
+        if pid not in floorplan.FLOORPLAN_PAGES:
+            return web.Response(status=404, text="unknown floorplan page" + chr(10))
+        from . import party_mode
+        style = request.query.get("s")
+        party = party_mode.is_enabled() if style not in ("767", "hal") else style == "hal"
+        try:
+            png, h = await asyncio.to_thread(
+                floorplan.render_png, pid, server.store, party, server.config.tz_name)
+        except Exception:
+            return web.Response(status=503, text="floorplan unavailable" + chr(10))
+        return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "no-store"})
+
+    app.router.add_get("/viewer/floorplan/{page_id}.png", handle_floorplan_png)

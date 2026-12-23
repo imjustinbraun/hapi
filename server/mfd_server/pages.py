@@ -2128,6 +2128,21 @@ def build_page(
         return build_page_h1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "n1":
         return build_page_n1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
+    if page_id in ("fp1", "fp2"):
+        # Floorplan pages are server-rendered images delivered through the hal_page
+        # image widget (drawn by mfd-client-c 0.4.x and by the browser viewer).
+        from . import floorplan
+        from . import party_mode
+        party = party_mode.is_enabled()
+        try:
+            widget = floorplan.image_widget(page_id, client_id, store, party, tz_name)
+            return floorplan.page_title(page_id, party), [widget]
+        except Exception as exc:  # never break the page stream; show a readable fallback
+            import logging
+            logging.getLogger(__name__).exception("floorplan render failed: %s", exc)
+            return "Floorplan", [{"id": "fp_err", "type": "label", "rect": [4, 12, 40, 3],
+                                  "text": "FLOORPLAN RENDER UNAVAILABLE", "size": 32,
+                                  "color": "amber", "align": "center"}]
     if page_id == "row":
         # Rowing preview slide (attic).
         from .rowing import build_page_row
