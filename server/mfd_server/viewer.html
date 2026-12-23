@@ -647,6 +647,18 @@
         const c = cols[ci];
         const cell = cells[c.key];
         if (!cell) continue;
+        if (cell.chip && Array.isArray(cell.parts) && cell.parts.length > 1 && cell.t && cell.c !== "black") {
+          // N1 FOR with several assignees ("ALE/JUSTIN"): each name in its own colour, "/" gray.
+          let px = colX[ci];
+          cell.parts.forEach((pt, idx) => {
+            if (!pt || !pt.t) return;
+            if (idx > 0) { drawAligned(fr, px, y, colW[ci], "left", "/", stale ? COLORS.gray : COLORS.gray); px += measureText(fr, "/"); }
+            const pc = stale ? COLORS.gray : (Array.isArray(pt.rgb) && pt.rgb.length === 3 ? rgbStr(pt.rgb[0], pt.rgb[1], pt.rgb[2]) : COLORS.gray);
+            drawAligned(fr, px, y, colW[ci], "left", pt.t, pc);
+            px += measureText(fr, String(pt.t));
+          });
+          continue;
+        }
         if (cell.chip && Array.isArray(cell.rgb) && cell.t) {
           // Domain category chip (N1, Dec 22, 2026): coloured outline + code.
           drawCellChip(fr, colX[ci], y, colW[ci], cell, stale);

@@ -973,12 +973,21 @@ def build_page_g1(
             else:
                 edt = datetime.fromtimestamp(ev.end_ts, tz=tz)
                 time_s = dt.strftime("%H:%M") + "-" + edt.strftime("%H:%M")
+            cal_label = ev.calendar or ev.location or ""
+            cal_cell: dict = {"t": cal_label[:10].upper(), "c": "gray"}
+            cal_rgb = g1_cal_color(ev.calendar or "") if ev.calendar else None
+            if cal_rgb is not None:
+                # CAL name in its calendar colour (Dec 23, 2026, Justin). Table cells only
+                # carry named colours, so the exact RGB rides in the chip/rgb fields that
+                # client >= 0.4.2 and the browser viewer draw; "c" is the nearest named
+                # colour for older clients.
+                cal_cell.update({"c": _nearest_named(cal_rgb), "chip": True, "rgb": list(cal_rgb)})
             rows.append({
                 "cells": {
                     "day": {"t": day_s, "c": "green" if dt.date() == today else "cyan"},
                     "time": {"t": time_s, "c": "amber" if not ev.all_day else "green"},
                     "title": {"t": _fit(ev.summary, 36), "c": "white"},
-                    "cal": {"t": (ev.calendar or ev.location)[:10].upper(), "c": "gray"},
+                    "cal": cal_cell,
                 }
             })
         note = _snapshot_note(cal, now, tz_name)
@@ -1515,6 +1524,35 @@ def calendar_column(label: str) -> int | None:
     return None
 
 
+# G1 agenda CAL column (Dec 23, 2026, Justin): each calendar name in its own colour.
+G1_CAL_ALIASES: dict[str, str] = {
+    "aire": "ale", "alejandra": "ale", "jb": "justin", "justin braun": "justin",
+    "cc": "chartercaptain", "charter captain": "chartercaptain", "chtr capt": "chartercaptain",
+}
+
+
+def g1_cal_color(label: str) -> tuple[int, int, int] | None:
+    """Canonical colour for a G1 CAL name, or None for unknown calendars (stay gray)."""
+    key = (label or "").strip().lower()
+    if not key:
+        return None
+    key = G1_CAL_ALIASES.get(key, key)
+    col = calendar_column(key)
+    if col is not None and col >= 0:
+        return CAL_COLUMNS[col][1]
+    if "holiday" in key:
+        return HOLIDAY_COLOR
+    return None
+
+
+def _nearest_named(rgb: tuple[int, int, int]) -> str:
+    """Nearest named palette colour, for clients that ignore chip/rgb."""
+    named = {"white": (232, 232, 232), "green": (0, 224, 96), "cyan": (0, 216, 240),
+             "amber": (255, 176, 0), "red": (255, 48, 48), "magenta": (255, 64, 255),
+             "gray": (112, 112, 112), "blue": (90, 150, 255)}
+    return min(named, key=lambda n: sum((a - b) ** 2 for a, b in zip(named[n], rgb)))
+
+
 def calendar_color(label: str) -> tuple[int, int, int]:
     col = calendar_column(label)
     if col is not None and col >= 0:
@@ -1897,6 +1935,7 @@ _CAT_FALLBACK = {
 # FOR column uses the same colour as their Trello ASSIGNED chip / calendar colour
 # (WHO_COLORS above; Elmer white). HOME / FAMILY (shared) stay muted gray text.
 N1_FOR_ALIASES: dict[str, str] = {"JB": "JUSTIN", "PERSONAL": "JUSTIN", "ALEJANDRA": "ALE",
+                                  "AIRE": "ALE", "CC": "CHARTERCAPTAIN",
                                   "CHTR CAPT": "CHARTERCAPTAIN", "CHARTER CAPTAIN": "CHARTERCAPTAIN"}
 N1_FOR_NEUTRAL: frozenset[str] = frozenset({"HOME", "FAMILY", "SHARED", "ALL", "HOUSE", ""})
 
@@ -1985,10 +2024,15 @@ def build_page_n1(
         # their own colour, drawn by client >= 0.4.2 and the browser viewer with the
         # same "chip"/"rgb" cell fields as the CAT chips. HOME / FAMILY stay gray text.
         who_col = n1_for_color(it.who)
+        who_parts = n1_for_parts(it.who)
         if who_col:
             who_cell = {"t": "" if blank else str(it.who or "").strip().upper(),
                         "c": "black" if blank else "gray",
                         "chip": True, "rgb": list(who_col)}
+            if len(who_parts) > 1:
+                # Several assignees ("ALE/JUSTIN"): per-name colours for renderers that
+                # can draw them (HAL 9000, browser viewer). Single-chip clients keep rgb.
+                who_cell["parts"] = [{"t": n, "rgb": list(c) if c else None} for n, c in who_parts]
         else:
             who_cell = {"t": _fit(it.who, 10), "c": c_who}
         rows.append({"cells": {

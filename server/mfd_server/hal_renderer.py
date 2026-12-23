@@ -215,6 +215,18 @@ def hline(d: ImageDraw.ImageDraw, x0: float, x1: float, y: float, col: Any, w: i
     d.line((x0, y, x1, y), fill=col, width=w)
 
 
+def _n1_for_chip(d: ImageDraw.ImageDraw, x: float, y: float, label: str,
+                 rgb: tuple[int, int, int], h: int = 26, size: int = 15) -> float:
+    """N1 FOR chip: dark fill, thin outline and text in the exact canonical colour."""
+    col = "#{:02x}{:02x}{:02x}".format(*rgb)
+    fill = "#{:02x}{:02x}{:02x}".format(*(v // 6 for v in rgb))
+    fnt = F(ALDRICH, size)
+    w = spaced_len(d, label, fnt, 2) + 22
+    d.rounded_rectangle((x, y - h / 2, x + w, y + h / 2), 5, fill=fill, outline=col, width=2)
+    stext(d, (x + w / 2, y), label, fnt, col, 2, "mm")
+    return w
+
+
 def owner_chip(d: ImageDraw.ImageDraw, x: float, y: float, label: str, h: int = 30, size: int = 18) -> float:
     bg, fg = OWNER.get(label.upper(), ("#dddddd", "#222222"))
     fnt = F(ALDRICH, size)
@@ -539,8 +551,14 @@ def _render_g1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
         day_c = "#7df0a0" if (cells.get("day") or {}).get("c") == "green" else dim
         time_t = str((cells.get("time") or {}).get("t", "")).upper()
         title_t = str((cells.get("title") or {}).get("t", "")).upper()[:46]
-        cal_t = str((cells.get("cal") or {}).get("t", "")).upper()
-        cal_col = pcol(cal_t)
+        cal_cell = cells.get("cal") or {}
+        cal_t = str(cal_cell.get("t", "")).upper()
+        # CAL name in its exact canonical calendar colour (pages.g1_cal_color sends "rgb").
+        rgb = cal_cell.get("rgb")
+        if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
+            cal_col = "#{:02x}{:02x}{:02x}".format(*(int(v) for v in rgb))
+        else:
+            cal_col = pcol(cal_t)
 
         stext(d, (x0, yy), f"{i + 1:02d}", F(MONO, 22), dim, 2, "lm")
         stext(d, (x0 + 68, yy), day_t, F(ALDRICH, 20), day_c, 3, "lm")
@@ -1096,17 +1114,26 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
 
         item_t = str((c.get("item") or {}).get("t", "")).upper()[:40]
         stext(d, (x0 + 350, yy), item_t, F(MONO, 22), ink, 1, "lm")
-        who = str((c.get("who") or {}).get("t", "")).upper()
-        who_parts = [x.strip() for x in who.replace(",", "/").split("/") if x.strip()]
-        if who in OWNER:
-            owner_chip(d, 1330, yy, who, h=26, size=15)
-        elif len(who_parts) > 1 and all(x in OWNER for x in who_parts):
-            # Several named assignees ("ALE/JUSTIN"): one chip each, in its own colour.
+        who_cell = c.get("who") or {}
+        who = str(who_cell.get("t", "")).upper()
+        # FOR chips in the exact canonical person/bot colours (Dec 23, 2026, Justin),
+        # same outlined style as the standard N1. Colours come from pages.n1_for_parts.
+        if who and who_cell.get("c") != "black":
+            parts = who_cell.get("parts")
+            if not (isinstance(parts, list) and parts):
+                rgb0 = who_cell.get("rgb")
+                parts = [{"t": who, "rgb": rgb0 if who_cell.get("chip") else None}]
             cx = 1330
-            for x in who_parts:
-                cx += owner_chip(d, cx, yy, x, h=26, size=15) + 6
-        else:
-            stext(d, (1330, yy), who, F(ALDRICH, 18), dim, 3, "lm")
+            for pt in parts:
+                name = str(pt.get("t", "")).upper()
+                rgb = pt.get("rgb")
+                if not name:
+                    continue
+                if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
+                    cx += _n1_for_chip(d, cx, yy, name, tuple(int(v) for v in rgb)) + 6
+                else:
+                    stext(d, (cx, yy), name, F(ALDRICH, 18), dim, 3, "lm")
+                    cx += spaced_len(d, name, F(ALDRICH, 18), 3) + 12
         wc = c.get("when") or {}
         wcol = "#ffd9a0" if wc.get("c") == "amber" else ink
         stext(d, (x1, yy), str(wc.get("t", "")).upper(), F(MONO, 21), wcol, 1, "rm")
