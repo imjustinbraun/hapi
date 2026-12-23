@@ -1469,26 +1469,27 @@ def garage_svg(x, y, w, h, mode, style, th) -> str:
 
     fov_stroke = "#00d8f0" if style == "767" else "#c2d4ff"
     fov_fill = "rgba(0,216,240,0.16)" if style == "767" else "rgba(180,205,255,0.20)"
-    # Garage outline sits upper-right of the card so the west-pointing BD cone and the
+    # Garage outline sits right of centre so the BD cone off the west wall and the
     # south-pointing DW cone have room. East = right, south = down.
     gw_, gh_ = 84, 58
-    gx, gy = x + w - gw_ - 58, y + 46
+    gx, gy = x + w - gw_ - 22, y + 46
     out.append(R(gx, gy, gw_, gh_, "rgba(255,255,255,0.02)", th["wall"], 2))
     out.append(T(gx + gw_ / 2, gy + gh_ / 2, "GARAGE", 10, th["dim"], "Aldrich", anchor="middle", ls=1))
     ok_bd = D["cam_ok"].get("back_deck", False)
     ok_dw = D["cam_ok"].get("driveway", False)
     bd_c = fov_stroke if ok_bd else th["r"]
     dw_c = fov_stroke if ok_dw else th["r"]
-    # BD: east side of the garage, pointing west toward the house and over the back deck.
-    bdx, bdy = gx + gw_ + 2, gy + gh_ * 0.5
-    out.append(px_wedge(bdx, bdy, 180, 50, 70, bd_c, fov_fill if ok_bd else "rgba(255,80,60,0.10)", ok_bd))
-    out.append(T(bdx + 9, bdy - 9, "BD", 12, bd_c, weight="700"))
+    # BD: west wall of the garage, pointing west and slightly south toward the house
+    # and over the back deck (Justin, Dec 23, 2026).
+    bdx, bdy = gx - 2, gy + gh_ * 0.5
+    out.append(px_wedge(bdx, bdy, 200, 50, 70, bd_c, fov_fill if ok_bd else "rgba(255,80,60,0.10)", ok_bd))
+    out.append(T(bdx - 4, bdy - 12, "BD", 12, bd_c, weight="700", anchor="end"))
     # DW: on the garage, pointing south down the driveway.
     dwx, dwy = gx + gw_ * 0.35, gy + gh_ + 2
     out.append(px_wedge(dwx, dwy, 90, 46, 70, dw_c, fov_fill if ok_dw else "rgba(255,80,60,0.10)", ok_dw))
     out.append(T(dwx + 30, dwy + 30, "DW", 12, dw_c, weight="700"))
     out.append(T(x + 14, y + h - 40, "BD", 12, bd_c, weight="700"))
-    out.append(T(x + 36, y + h - 40, "E SIDE → HOUSE / DECK", 10.5, th["dim"]))
+    out.append(T(x + 36, y + h - 40, "W SIDE → HOUSE / DECK", 10.5, th["dim"]))
     out.append(T(x + 14, y + h - 22, "DW", 12, dw_c, weight="700"))
     out.append(T(x + 36, y + h - 22, "→ SOUTH DOWN DRIVEWAY", 10.5, th["dim"]))
     out.append(T(x + w - 12, y + h - 22, f"{F(D['pwr_gar'], '.0f')} W", 13, th["g"], weight="700", anchor="end"))
@@ -1850,7 +1851,7 @@ def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name:
         "type": "hal_page",
         "bg_url": "/hal/bg/black" if style == "767" else f"/hal/bg/{'teal' if page_id == 'fp1' else 'royal'}",
         "fg_url": f"/hal/fg/{client_id}/{page_id}?h={h}&s={style}",
-        "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 1, "dir": 1}],
+        "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 0, "dir": 0}],
         "blinks": [],
         "floorplan": True,
         "style": style,

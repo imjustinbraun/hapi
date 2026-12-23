@@ -1345,19 +1345,29 @@
   // Server-rendered image pages (floorplans fp1/fp2): the PNG already contains the
   // full 1920x1080 frame in the current look (767 EFIS, or HAL 9000 in Party Mode).
   const fpImages = {};
+  // Last fully loaded floorplan image per page. While a newer frame loads, the
+  // previous frame stays on screen, so data updates never blank the page.
+  const fpShown = {};
+  const fpKeyOf = (u) => (u.match(/floorplan\/(fp\d)\.png/) || [])[1] || u;
   function drawFloorplanImage(url) {
+    const pageKey = fpKeyOf(url);
     let entry = fpImages[url];
     if (!entry) {
       const img = new Image();
       entry = fpImages[url] = { img: img, ok: false };
-      img.onload = () => { entry.ok = true; render(); };
+      img.onload = () => { entry.ok = true; fpShown[pageKey] = img; render(); };
       img.onerror = () => { entry.failed = true; };
       img.src = url;
       const keys = Object.keys(fpImages);
-      if (keys.length > 8) delete fpImages[keys[0]];
+      if (keys.length > 8) {
+        const drop = keys.find(k => fpImages[k].img !== fpShown[fpKeyOf(k)]);
+        if (drop) delete fpImages[drop];
+      }
     }
     if (entry.ok) {
       ctx.drawImage(entry.img, 0, 0, W, H);
+    } else if (fpShown[pageKey]) {
+      ctx.drawImage(fpShown[pageKey], 0, 0, W, H);
     } else {
       const f = nearestFace(32);
       drawAligned(f, 0, Math.floor(H / 2 - f.cellH / 2), W, "center", "LOADING FLOORPLAN...", COLORS.cyan);
