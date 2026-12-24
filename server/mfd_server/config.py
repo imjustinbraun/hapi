@@ -29,7 +29,7 @@ class ServerConfig:
     trello_key: str = ""
     trello_token: str = ""
     trello_board_id: str = ""
-    default_page: str = "d1"
+    default_page: str = "h2"
     calendar_snapshot: str = "/var/lib/mfd-server/calendar.json"
     trello_snapshot: str = "/var/lib/mfd-server/trello.json"
 
@@ -83,7 +83,7 @@ class ServerConfig:
             trello_key=os.environ.get("MFD_TRELLO_KEY", "").strip(),
             trello_token=os.environ.get("MFD_TRELLO_TOKEN", "").strip(),
             trello_board_id=os.environ.get("MFD_TRELLO_BOARD_ID", "").strip(),
-            default_page=os.environ.get("MFD_DEFAULT_PAGE", "d1").strip() or "d1",
+            default_page=os.environ.get("MFD_DEFAULT_PAGE", "h2").strip() or "h2",
             calendar_snapshot=os.environ.get("MFD_CALENDAR_SNAPSHOT", "/var/lib/mfd-server/calendar.json").strip(),
             trello_snapshot=os.environ.get("MFD_TRELLO_SNAPSHOT", "/var/lib/mfd-server/trello.json").strip(),
         )

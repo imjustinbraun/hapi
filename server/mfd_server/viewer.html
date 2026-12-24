@@ -1342,39 +1342,93 @@
     if (w.footer_right) drawText(f16, W - 24 - measureText(f16, w.footer_right), H - 31, w.footer_right, FOOT);
   }
 
-  // Server-rendered image pages (floorplans fp1/fp2): the PNG already contains the
-  // full 1920x1080 frame in the current look (767 EFIS, or HAL 9000 in Party Mode).
-  const fpImages = {};
-  // Last fully loaded floorplan image per page. While a newer frame loads, the
-  // previous frame stays on screen, so data updates never blank the page.
+  // Server-rendered image pages (floorplans h3/h4, legacy fp1/fp2): the PNG already
+  // contains the full 1920x1080 frame in the current look (767 EFIS, or HAL 9000 in Party Mode).
+  const fpImages = {};      // url -> { img, ok, failed, at }
+  // Last fully decoded floorplan frame per page (h3 / h4). While a newer frame
+  // loads and decodes, the previous frame stays on screen.
   const fpShown = {};
-  const fpKeyOf = (u) => (u.match(/floorplan\/(fp\d)\.png/) || [])[1] || u;
+  const FP_LEGACY = { fp1: "h3", fp2: "h4" };
+  const fpKeyOf = (u) => {
+    const m = u.match(/floorplan\/((?:fp|h)\d)\.png/);
+    if (!m) return u;
+    return FP_LEGACY[m[1]] || m[1];
+  };
+  function fpPreload(url) {
+    let entry = fpImages[url];
+    if (entry) return entry;
+    const img = new Image();
+    entry = fpImages[url] = { img: img, ok: false, at: Date.now() };
+    img.decoding = "async";
+    const ready = () => {
+      if (entry.ok) return;
+      entry.ok = true;
+      fpShown[fpKeyOf(url)] = img;
+      render();
+    };
+    img.onload = () => {
+      // Only treat the frame as ready once it is fully decoded, so the swap
+      // never paints a half-decoded bitmap.
+      if (typeof img.decode === "function") img.decode().then(ready, ready);
+      else ready();
+    };
+    img.onerror = () => { entry.failed = true; };
+    img.src = url;
+    // Bound the cache; never drop a frame that is currently the shown one.
+    const keys = Object.keys(fpImages);
+    if (keys.length > 12) {
+      const drop = keys.filter(k => fpImages[k].img !== fpShown[fpKeyOf(k)])
+                       .sort((a, b) => fpImages[a].at - fpImages[b].at)[0];
+      if (drop) delete fpImages[drop];
+    }
+    return entry;
+  }
+  // Returns true if a floorplan frame (new or previous) was painted.
   function drawFloorplanImage(url) {
     const pageKey = fpKeyOf(url);
-    let entry = fpImages[url];
-    if (!entry) {
-      const img = new Image();
-      entry = fpImages[url] = { img: img, ok: false };
-      img.onload = () => { entry.ok = true; fpShown[pageKey] = img; render(); };
-      img.onerror = () => { entry.failed = true; };
-      img.src = url;
-      const keys = Object.keys(fpImages);
-      if (keys.length > 8) {
-        const drop = keys.find(k => fpImages[k].img !== fpShown[fpKeyOf(k)]);
-        if (drop) delete fpImages[drop];
-      }
-    }
+    const entry = fpPreload(url);
     if (entry.ok) {
       ctx.drawImage(entry.img, 0, 0, W, H);
-    } else if (fpShown[pageKey]) {
-      ctx.drawImage(fpShown[pageKey], 0, 0, W, H);
-    } else {
-      const f = nearestFace(32);
-      drawAligned(f, 0, Math.floor(H / 2 - f.cellH / 2), W, "center", "LOADING FLOORPLAN...", COLORS.cyan);
+      return true;
     }
+    if (fpShown[pageKey]) {
+      ctx.drawImage(fpShown[pageKey], 0, 0, W, H);
+      return true;
+    }
+    return false;
+  }
+  function floorplanWidget(pageMsg) {
+    if (!pageMsg) return null;
+    return (pageMsg.widgets || []).find(w => w.type === "hal_page" && w.floorplan && w.png_url) || null;
+  }
+  // Preload floorplan frames as soon as their page data arrives (even in the
+  // background), so switching to h3/h4 never waits on a download.
+  function fpPreloadFromPage(pageMsg) {
+    const w = floorplanWidget(pageMsg);
+    if (w) fpPreload(w.png_url);
   }
 
+  let fpEverPainted = false;
   function renderPage(pageMsg, alerts) {
+    const halW0 = floorplanWidget(pageMsg);
+    if (halW0) {
+      // Floorplan pages: paint the decoded frame straight over the previous
+      // picture. Never clear to black first, so an update or page switch can
+      // never flash black or "LOADING" while the next PNG is on its way.
+      if (!drawFloorplanImage(halW0.png_url)) {
+        // Nothing decoded yet for this floorplan (very first view only): keep
+        // whatever is on screen unless it is blank, then show the loading note.
+        if (!fpEverPainted) {
+          fillRect(0, 0, W, H, COLORS.black);
+          const f = nearestFace(32);
+          drawAligned(f, 0, Math.floor(H / 2 - f.cellH / 2), W, "center", "LOADING FLOORPLAN...", COLORS.cyan);
+        }
+      } else {
+        fpEverPainted = true;
+      }
+      syncVideoOverlay(null);
+      return;
+    }
     fillRect(0, 0, W, H, COLORS.black);
     if (!pageMsg) {
       const f = nearestFace(32);
@@ -1383,12 +1437,6 @@
       return;
     }
     let videoWidget = null;
-    const halW = (pageMsg.widgets || []).find(w => w.type === "hal_page" && w.floorplan && w.png_url);
-    if (halW) {
-      drawFloorplanImage(halW.png_url);
-      syncVideoOverlay(null);
-      return;
-    }
     for (const w of (pageMsg.widgets || [])) {
       switch (w.type) {
         case "header":      drawHeader(w); break;
@@ -1418,6 +1466,7 @@
     if (Array.isArray(alerts)) {
       for (let i = 0; i < Math.min(3, alerts.length); i++) drawBanner(alerts[i]);
     }
+    fpEverPainted = true;
     syncVideoOverlay(videoWidget);
   }
 
@@ -1494,7 +1543,9 @@
   const params = new URLSearchParams(location.search);
   let screensMeta = [];
   let selectedScreen = params.get("screen") || "tv-right";
-  let pinnedPageParam = params.get("page") || null;
+  const PAGE_ALIASES = { d1: "h2", fp1: "h3", fp2: "h4" };
+  const canonPage = (id) => id ? (PAGE_ALIASES[String(id).toLowerCase()] || id) : id;
+  let pinnedPageParam = canonPage(params.get("page")) || null;
   let autoRotate = !pinnedPageParam;
   let rotEntries = [];
   let rotIdx = 0;
@@ -1627,10 +1678,12 @@
         if (typeof m.utc_offset_s === "number") rctx.utcOffsetS = m.utc_offset_s;
       } else if (t === "page") {
         pageCache[m.page_id] = m;
+        fpPreloadFromPage(m);
         if (!m.background && !pinnedPageParam && !shownId) shownId = m.page_id;
         if (m.page_id === shownId) render();
       } else if (t === "patch") {
         applyPatch(m.page_id, m.rev, m.ops || []);
+        fpPreloadFromPage(pageCache[m.page_id]);
         if (m.page_id === shownId) render();
       } else if (t === "alerts") {
         activeAlerts = Array.isArray(m.active) ? m.active : [];

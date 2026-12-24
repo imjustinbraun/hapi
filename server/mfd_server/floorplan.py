@@ -1,9 +1,10 @@
-"""Live floorplan pages for the MFD displays (fp1 / fp2).
+"""Live floorplan pages for the MFD displays (h3 / h4, formerly fp1 / fp2).
 
 Two floorplan pages, each drawn in the everyday Boeing 767 EFIS look and in the
 HAL 9000 look (Party Mode):
-  fp1  767: FP 01 ENVIRONMENTAL & THERMAL SYNOPTIC   HAL: LS 01 LIFE SUPPORT
-  fp2  767: FP 02 ELECTRICAL & PERIMETER SYNOPTIC    HAL: PS 02 POWER & SEC
+  h3  767: H3 ENVIRONMENTAL & THERMAL SYNOPTIC   HAL: HS 03 LIFE SUPPORT
+  h4  767: H4 ELECTRICAL & PERIMETER SYNOPTIC    HAL: HS 04 POWER & SEC
+Legacy ids fp1 / fp2 are accepted as aliases of h3 / h4.
 
 The pages are rendered server-side to a 1920x1080 image (SVG -> CairoSVG) and
 delivered to the Pi clients (mfd-client-c 0.4.2) through the existing
@@ -22,7 +23,17 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-FLOORPLAN_PAGES: dict[str, str] = {"fp1": "env", "fp2": "pwr"}
+FLOORPLAN_PAGES: dict[str, str] = {"h3": "env", "h4": "pwr"}
+# Legacy ids (before the Dec 23, 2026 H1-H4 convergence) still resolve.
+FLOORPLAN_ALIASES: dict[str, str] = {"fp1": "h3", "fp2": "h4"}
+
+
+def canonical_floorplan_id(page_id: str) -> str:
+    return FLOORPLAN_ALIASES.get(page_id, page_id)
+
+
+def is_floorplan(page_id: str) -> bool:
+    return canonical_floorplan_id(page_id) in FLOORPLAN_PAGES
 
 # Set by the server at startup (used by the HAL screensaver PNG path).
 STORE: Any = None
@@ -1665,7 +1676,7 @@ def build_svg(mode: str, style: str) -> str:
         p.append(R(0, 0, W, H, "#000000"))
         top, bot = 78, 44
         # header
-        pid = "FP 01" if mode == "env" else "FP 02"
+        pid = "H3" if mode == "env" else "H4"
         title = "ENVIRONMENTAL & THERMAL SYNOPTIC" if mode == "env" else "ELECTRICAL & PERIMETER SYNOPTIC"
         p.append(R(34, 22, 92, 36, "#00d8f0", rx=3))
         p.append(T(80, 41, pid, 21, "#000000", "Aldrich", anchor="middle", ls=3))
@@ -1690,12 +1701,12 @@ def build_svg(mode: str, style: str) -> str:
             c0, c1 = "#4aa3d0", "#25597a"
             line_c, dim = "rgba(191,233,245,0.40)", "#a9dcef"
             plate_bg, plate_fg, ink = "#e3f2f7", "#2a5f7c", "#d6f4fb"
-            cap, plate_txt, big = "GAIA GARDENS  ·  ENVIRONMENTAL DECK PLAN", "LS 01", "LIFE SUPPORT"
+            cap, plate_txt, big = "GAIA GARDENS  ·  ENVIRONMENTAL DECK PLAN", "HS 03", "LIFE SUPPORT"
         else:
             c0, c1 = "#2438ad", "#172a86"
             line_c, dim = "rgba(197,203,238,0.38)", "#b3bce4"
             plate_bg, plate_fg, ink = "#e4e7f4", "#1d2f86", "#e2e6f6"
-            cap, plate_txt, big = "GAIA GARDENS  ·  POWER & PERIMETER DECK PLAN", "PS 02", "POWER & SEC"
+            cap, plate_txt, big = "GAIA GARDENS  ·  POWER & PERIMETER DECK PLAN", "HS 04", "POWER & SEC"
         p.append('<defs><radialGradient id="bg" cx="50%" cy="46%" r="66%">'
                  f'<stop offset="0" stop-color="{c0}"/><stop offset="1" stop-color="{c1}"/></radialGradient></defs>')
         p.append(R(0, 0, W, H, "url(#bg)"))
@@ -1788,10 +1799,11 @@ def style_for(party: bool) -> str:
 
 
 def render_image(page_id: str, store: Any, party: bool, tz_name: str = "America/Chicago"):
-    """Return a 1920x1080 RGB PIL image for fp1/fp2 in the requested style."""
+    """Return a 1920x1080 RGB PIL image for h3/h4 in the requested style."""
     import cairosvg
     from PIL import Image
 
+    page_id = canonical_floorplan_id(page_id)
     mode = FLOORPLAN_PAGES[page_id]
     style = style_for(party)
     key = (page_id, style)
@@ -1819,6 +1831,7 @@ def _rgb565_zlib(img) -> bytes:
 
 def render_zlib(page_id: str, store: Any, party: bool, tz_name: str = "America/Chicago") -> tuple[bytes, str]:
     img = render_image(page_id, store, party, tz_name)
+    page_id = canonical_floorplan_id(page_id)
     key = (page_id, style_for(party))
     sig = _IMG_CACHE[key][0]
     hit = _Z_CACHE.get(key)
@@ -1831,6 +1844,7 @@ def render_zlib(page_id: str, store: Any, party: bool, tz_name: str = "America/C
 
 def render_png(page_id: str, store: Any, party: bool, tz_name: str = "America/Chicago") -> tuple[bytes, str]:
     img = render_image(page_id, store, party, tz_name)
+    page_id = canonical_floorplan_id(page_id)
     key = (page_id, style_for(party))
     sig = _IMG_CACHE[key][0]
     hit = _PNG_CACHE.get(key)
@@ -1846,10 +1860,11 @@ def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name:
     """hal_page widget the Pi client (0.4.x) fetches and draws as a full-screen image."""
     _, h = render_zlib(page_id, store, party, tz_name)
     style = style_for(party)
+    page_id = canonical_floorplan_id(page_id)
     return {
         "id": "hal",
         "type": "hal_page",
-        "bg_url": "/hal/bg/black" if style == "767" else f"/hal/bg/{'teal' if page_id == 'fp1' else 'royal'}",
+        "bg_url": "/hal/bg/black" if style == "767" else f"/hal/bg/{'teal' if page_id == 'h3' else 'royal'}",
         "fg_url": f"/hal/fg/{client_id}/{page_id}?h={h}&s={style}",
         "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 0, "dir": 0}],
         "blinks": [],
@@ -1861,5 +1876,5 @@ def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name:
 
 def page_title(page_id: str, party: bool) -> str:
     if party:
-        return "Life Support" if page_id == "fp1" else "Power & Security"
-    return "Floorplan Environment" if page_id == "fp1" else "Floorplan Electrical & Perimeter"
+        return "Life Support" if canonical_floorplan_id(page_id) == "h3" else "Power & Security"
+    return "Floorplan Environment" if canonical_floorplan_id(page_id) == "h3" else "Floorplan Electrical & Perimeter"

@@ -19,6 +19,7 @@ from .rowing import ROW_PAGE_ID, rotation_pages_for
 from . import detections as det_mod
 from .protocol import diff_widgets, msg_alerts, msg_config, msg_goto, msg_page, msg_patch, msg_ping, msg_time
 from .trello_client import TrelloStore
+from . import rotations as rot
 
 log = logging.getLogger("mfd.server")
 
@@ -343,7 +344,7 @@ class MFDServer:
 
     async def handle_switch_page(self, request: web.Request) -> web.Response:
         cid = request.match_info["client_id"]
-        pid = request.match_info["page_id"]
+        pid = rot.canonical_page_id(request.match_info["page_id"])
         sess = self.clients.get(cid)
         if not sess or sess.ws.closed:
             return web.json_response({"error": "client not connected"}, status=404)
@@ -365,7 +366,7 @@ class MFDServer:
 
     async def handle_page_json(self, request: web.Request) -> web.Response:
         cid = request.match_info["client_id"]
-        pid = request.match_info["page_id"]
+        pid = rot.canonical_page_id(request.match_info["page_id"])
         try:
             title, widgets = build_page(
                 pid, self.store, cid, self.config.tz_name,
@@ -381,7 +382,7 @@ class MFDServer:
             return web.json_response({"error": "unknown page"}, status=404)
 
     async def handle_render_txt(self, request: web.Request) -> web.Response:
-        pid = request.match_info["page_id"]
+        pid = rot.canonical_page_id(request.match_info["page_id"])
         cid = request.query.get("client_id", "ale-office")
         try:
             title, widgets = build_page(
@@ -486,7 +487,7 @@ class MFDServer:
                     elif mt == "pong":
                         pass
                     elif mt == "resync":
-                        pid = str(data.get("page_id", home_page))
+                        pid = rot.canonical_page_id(str(data.get("page_id", home_page)))
                         try:
                             title, widgets = await self._build_page_for_client(pid, client_id)
                             rev = sess.page_revs.get(pid, 0) + 1
@@ -532,10 +533,10 @@ class MFDServer:
         if not self._hal_authorized(request):
             return web.Response(status=403, text="forbidden")
         cid = request.match_info["client_id"]
-        pid = request.match_info["page_id"]
+        pid = rot.canonical_page_id(request.match_info["page_id"])
         from . import hal_renderer
         from . import floorplan
-        if pid in floorplan.FLOORPLAN_PAGES:
+        if floorplan.is_floorplan(pid):
             from . import party_mode
             try:
                 data, _h = await asyncio.to_thread(

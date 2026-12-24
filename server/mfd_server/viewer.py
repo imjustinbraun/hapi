@@ -253,7 +253,7 @@ def setup_viewer(app: web.Application, server) -> None:
                             state["reset"] = True
                             wake.set()
                     elif mt == "request_page":
-                        pid = str(data.get("page_id") or "").strip()
+                        pid = rot.canonical_page_id(str(data.get("page_id") or "").strip())
                         if pid:
                             state["extra_pages"].add(pid)
                             wake.set()
@@ -387,7 +387,7 @@ def setup_viewer(app: web.Application, server) -> None:
     async def handle_floorplan_png(request: web.Request) -> web.Response:
         pid = request.match_info["page_id"]
         from . import floorplan
-        if pid not in floorplan.FLOORPLAN_PAGES:
+        if not floorplan.is_floorplan(pid):
             return web.Response(status=404, text="unknown floorplan page" + chr(10))
         from . import party_mode
         style = request.query.get("s")

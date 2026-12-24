@@ -1494,7 +1494,7 @@ def _render_h1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
 # =========================================================================
 # Public entry point + cache
 # =========================================================================
-HAL_PAGES = {"d1", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1", "h1"}
+HAL_PAGES = {"h2", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1", "h1"}
 
 # Cache rendered fg zlib bytes by (client_id, page_id) -> (raw_sig, hal_widgets, zbytes)
 _fg_cache: dict[tuple[str, str], tuple[str, list[dict], bytes]] = {}
@@ -1532,7 +1532,7 @@ def render_hal_page(
     if cached is not None and cached[0] == sig:
         return cached[1], None
 
-    if page_id == "d1":
+    if page_id == "h2":
         img, pal, reveals, blinks = _render_d1(widgets, tz_name)
     elif page_id == "g1":
         img, pal, reveals, blinks = _render_g1(widgets, tz_name)
@@ -1616,7 +1616,7 @@ def get_background_png(pal: str) -> bytes:
 
 
 def palette_for_page(page_id: str) -> str:
-    return {"d1": "teal", "g1": "blue", "g2": "blue", "g3": "royal", "t1": "mauve",
+    return {"h2": "teal", "g1": "blue", "g2": "blue", "g3": "royal", "t1": "mauve",
             "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red", "a1": "blue", "h1": "teal"}.get(page_id, "teal")
 
 
@@ -1643,12 +1643,13 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
     rectangle in pixels plus the camera stream id (never the RTSP URL).
     """
     from . import floorplan as _fp
-    if page_id in _fp.FLOORPLAN_PAGES:
+    if _fp.is_floorplan(page_id):
         # Mac HAL 9000 screensavers always use the HAL look.
         png, h = _fp.render_png(page_id, _fp.STORE, True, tz_name)
-        pal = "teal" if page_id == "fp1" else "royal"
+        page_id = _fp.canonical_floorplan_id(page_id)
+        pal = "teal" if page_id == "h3" else "royal"
         meta = {"page_id": page_id, "palette": pal, "hash": h, "w": W, "h": H,
-                     "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 1, "dir": 1}],
+                     "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 0, "dir": 0}],
                      "blinks": [], "hal": True}
         key = (client_id, page_id)
         if len(_png_cache) >= PNG_CACHE_MAX and key not in _png_cache:
@@ -1662,7 +1663,7 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
     if hit is not None and hit[0] == sig:
         return hit[1], hit[2]
 
-    if page_id == "d1":
+    if page_id == "h2":
         img, pal, reveals, blinks = _render_d1(widgets, tz_name)
     elif page_id == "g1":
         img, pal, reveals, blinks = _render_g1(widgets, tz_name)

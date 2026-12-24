@@ -139,13 +139,13 @@ PROFILES: dict[str, ClientProfile] = {
             {"id": "c1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t1", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g2", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "d1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "h2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "c2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "d1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "h2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "d1", "dwell_s": 25, "enabled": True, "rotate": True},
+            {"id": "h2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "a1", "dwell_s": 30, "enabled": True, "rotate": False},
             {"id": "h1", "dwell_s": 30, "enabled": True, "rotate": False},
         ),
@@ -165,7 +165,7 @@ PROFILES: dict[str, ClientProfile] = {
             {"id": "t2", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g3", "dwell_s": 25, "enabled": True, "rotate": True},
             {"id": "g1", "dwell_s": 25, "enabled": True, "rotate": True},
-            {"id": "d1", "dwell_s": 60, "enabled": True, "rotate": False},
+            {"id": "h2", "dwell_s": 60, "enabled": True, "rotate": False},
         ),
         min_font_px=16,
         max_streams=1,
@@ -174,11 +174,11 @@ PROFILES: dict[str, ClientProfile] = {
     # No calendar or Trello in rotation.
     "tv-right": ClientProfile(
         profile="tv-right",
-        home_page="d1",
+        home_page="h2",
         pages=(
-            {"id": "d1", "dwell_s": 45, "enabled": True, "rotate": True},
+            {"id": "h2", "dwell_s": 45, "enabled": True, "rotate": True},
             {"id": "c1", "dwell_s": 30, "enabled": True, "rotate": True},
-            {"id": "d1", "dwell_s": 45, "enabled": True, "rotate": True},
+            {"id": "h2", "dwell_s": 45, "enabled": True, "rotate": True},
             {"id": "c2", "dwell_s": 30, "enabled": True, "rotate": True},
             {"id": "h1", "dwell_s": 30, "enabled": True, "rotate": False},
             {"id": "a1", "dwell_s": 30, "enabled": True, "rotate": False},
@@ -700,7 +700,7 @@ def build_page_d1(
         "type": "footer",
         "rect": [0, 25, 48, 2],
         "chips": _footer_chips(store, now, cameras, cal, trello),
-        "right": f"mfd v0.2 d1 · {_tz_short(tz_name)}",
+        "right": f"mfd v0.2 h2 · {_tz_short(tz_name)}",
         "ts": now,
         "stale_after_s": 600,
         "stale": False,
@@ -2097,6 +2097,8 @@ def build_page(
     cal: CalendarStore | None = None,
     trello: TrelloStore | None = None,
 ) -> tuple[str, list[dict]]:
+    from .rotations import canonical_page_id
+    page_id = canonical_page_id(page_id)
     prof = get_profile(client_id)
     rot_ids = rotation_page_ids(prof)
     if page_id in rot_ids:
@@ -2105,7 +2107,7 @@ def build_page(
         page_ids = [p["id"] for p in prof.pages if p.get("enabled", True)]
     pi = (page_ids.index(page_id) + 1) if page_id in page_ids else 1
     pn = max(1, len(page_ids))
-    if page_id == "d1":
+    if page_id == "h2":
         return build_page_d1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "c1":
         return build_page_c1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
@@ -2128,7 +2130,7 @@ def build_page(
         return build_page_h1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
     if page_id == "n1":
         return build_page_n1(store, client_id, tz_name, cameras, cal, trello, pi, pn)
-    if page_id in ("fp1", "fp2"):
+    if page_id in ("h3", "h4"):
         # Floorplan pages are server-rendered images delivered through the hal_page
         # image widget (drawn by mfd-client-c 0.4.x and by the browser viewer).
         from . import floorplan

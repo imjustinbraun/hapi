@@ -31,7 +31,7 @@ SCREENS: dict[str, str] = {
 
 # Page ids the server can build (build_page in pages.py), with friendly names.
 PAGE_NAMES: dict[str, str] = {
-    "d1": "House Systems",
+    "h2": "House Systems",
     "c1": "Driveway camera",
     "c2": "Back Deck camera",
     "g1": "Calendar Agenda",
@@ -42,8 +42,8 @@ PAGE_NAMES: dict[str, str] = {
     "a1": "Ale's Office Comfort",
     "h1": "House Status",
     "n1": "Notifications",
-    "fp1": "Floorplan Environment (FP 01 / HAL LS 01)",
-    "fp2": "Floorplan Electrical & Perimeter (FP 02 / HAL PS 02)",
+    "h3": "Floorplan Environment (H3 / HAL HS 03)",
+    "h4": "Floorplan Electrical & Perimeter (H4 / HAL HS 04)",
 }
 
 # The rowing preview slide is inserted automatically on Ale's office TV around
@@ -79,12 +79,12 @@ def _ss(seq: list[tuple[str, int]]) -> tuple[dict, ...]:
 # different dwell times so they do not change pages in lockstep. Durations include the
 # ~3 s HAL print-in animation.
 SCREENSAVER_DEFAULTS: dict[str, tuple[dict, ...]] = {
-    "mac-office-left": _ss([("d1", 40), ("n1", 30), ("g3", 35)]),
+    "mac-office-left": _ss([("h2", 40), ("n1", 30), ("g3", 35)]),
     "mac-office-right": _ss([("g2", 33), ("t1", 37), ("t2", 31)]),
-    "mac-office-laptop": _ss([("d1", 40), ("g2", 30), ("t1", 35), ("n1", 30)]),
-    "mac-downstairs-left": _ss([("d1", 40), ("g3", 35), ("t2", 30)]),
+    "mac-office-laptop": _ss([("h2", 40), ("g2", 30), ("t1", 35), ("n1", 30)]),
+    "mac-downstairs-left": _ss([("h2", 40), ("g3", 35), ("t2", 30)]),
     "mac-downstairs-right": _ss([("t1", 37), ("g2", 33), ("n1", 29)]),
-    "mac-downstairs-laptop": _ss([("g1", 35), ("d1", 40), ("t1", 35), ("n1", 30)]),
+    "mac-downstairs-laptop": _ss([("g1", 35), ("h2", 40), ("t1", 35), ("n1", 30)]),
 }
 
 
@@ -125,10 +125,24 @@ def default_pages(screen: str) -> list[dict]:
     return [dict(p) for p in prof.pages]
 
 
+# Legacy page ids (Dec 23, 2026 convergence of the house pages into H1-H4):
+#   d1 House Systems -> h2, fp1 Floorplan Environment -> h3, fp2 Floorplan Electrical -> h4.
+# Old ids are still accepted anywhere a page id arrives (settings file, configurator
+# saves, URLs, Pi requests) and are normalized to the new id.
+LEGACY_PAGE_IDS: dict[str, str] = {"d1": "h2", "fp1": "h3", "fp2": "h4"}
+
+
+def canonical_page_id(pid):
+    """Map a legacy page id (d1/fp1/fp2) to its H1-H4 id; other ids unchanged."""
+    if isinstance(pid, str):
+        return LEGACY_PAGE_IDS.get(pid.strip().lower(), pid)
+    return pid
+
+
 def _check_entry(e, where: str) -> dict:
     if not isinstance(e, dict):
         raise RotationError(f"{where}: entry must be an object")
-    pid = e.get("id")
+    pid = canonical_page_id(e.get("id"))
     if not isinstance(pid, str) or pid not in PAGE_NAMES:
         if pid in AUTO_PAGES:
             raise RotationError(f"{where}: '{pid}' is added automatically and cannot be configured")

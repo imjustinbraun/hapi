@@ -241,6 +241,7 @@ def setup_screensaver(app: web.Application, server) -> None:
         from . import hal_renderer
         if cid not in rot.SCREENSAVER_SCREENS and cid not in rot.SCREENS:
             return None
+        pid = rot.canonical_page_id(pid)
         if pid not in rot.PAGE_NAMES:
             return None
         try:
