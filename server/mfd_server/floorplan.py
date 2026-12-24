@@ -1856,6 +1856,36 @@ def render_png(page_id: str, store: Any, party: bool, tz_name: str = "America/Ch
     return buf.getvalue(), sig[:10]
 
 
+def hal_reveals(style: str) -> list[dict]:
+    """Reveal descriptors for the floorplan image pages.
+
+    HAL look (Party Mode / Mac screensavers): the classic slow HAL 9000 computer
+    print-in, about 2.9 s in total: the header prints left to right, then the deck
+    plans are drawn in staggered horizontal bands top to bottom, then the footer.
+    The Pi client (mfd_hal.c), the Mac screensaver (HAL9000View.swift) and the HTML
+    screensaver all restart the reveal only when a bay/screen switches to a different
+    page, so periodic in-place data refreshes of the same floorplan update the frame
+    without replaying the reveal (no flicker).
+
+    767 look: unchanged single instant full-frame reveal.
+    """
+    if style != "hal":
+        return [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 0, "dir": 0}]
+    top, bot = 132, 42
+    revs: list[dict] = [{"x": 0, "y": 0, "w": W, "h": top, "t0": 0, "dur": 320, "dir": 1}]
+    bands = 8
+    body_h = H - bot - top
+    for i in range(bands):
+        y0 = top + (body_h * i) // bands
+        y1 = top + (body_h * (i + 1)) // bands
+        # alternate sweep direction for the computer-drawing look
+        revs.append({"x": 0, "y": y0, "w": W, "h": y1 - y0, "t0": 300 + i * 260,
+                     "dur": 520, "dir": 1})
+    # last band ends at 300 + 7*260 + 520 = 2640 ms
+    revs.append({"x": 0, "y": H - bot, "w": W, "h": bot, "t0": 2640, "dur": 260, "dir": 1})
+    return revs
+
+
 def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name: str = "America/Chicago") -> dict:
     """hal_page widget the Pi client (0.4.x) fetches and draws as a full-screen image."""
     _, h = render_zlib(page_id, store, party, tz_name)
@@ -1866,7 +1896,7 @@ def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name:
         "type": "hal_page",
         "bg_url": "/hal/bg/black" if style == "767" else f"/hal/bg/{'teal' if page_id == 'h3' else 'royal'}",
         "fg_url": f"/hal/fg/{client_id}/{page_id}?h={h}&s={style}",
-        "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 0, "dir": 0}],
+        "reveals": hal_reveals(style),
         "blinks": [],
         "floorplan": True,
         "style": style,

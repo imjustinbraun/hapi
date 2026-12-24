@@ -44,11 +44,13 @@ PAGE_NAMES: dict[str, str] = {
     "n1": "Notifications",
     "h3": "Floorplan Environment (H3 / HAL HS 03)",
     "h4": "Floorplan Electrical & Perimeter (H4 / HAL HS 04)",
+    "row": "Rowing Preview (WHOOP + Plan)",
 }
 
-# The rowing preview slide is inserted automatically on Ale's office TV around
-# scheduled rows; it is not a rotation entry that can be configured.
-AUTO_PAGES: dict[str, str] = {"row": "Rowing preview (added automatically before rows)"}
+# The rowing preview slide ("row") is selectable like any other view (Dec 23, 2026).
+# It is still inserted automatically on Ale's office TV around scheduled rows, unless it
+# is already part of that TV's rotation. AUTO_PAGES is kept (empty) for older callers.
+AUTO_PAGES: dict[str, str] = {}
 
 # Virtual "screens" for the HAL 9000 Mac screensavers. They are not Pi clients: nothing
 # connects for them, they never appear in /clients or the browser viewer's screen list,

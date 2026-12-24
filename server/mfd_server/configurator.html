@@ -94,7 +94,8 @@
 <main id="screens">Loading…</main>
 <footer>
   Pages marked as not rotating are kept available on that screen but are not part of its cycle.
-  The rowing preview slide on Ale's office TV is added automatically before scheduled rows.
+  Rowing Preview (row) can be added to any rotation. On Ale's office TV it is also added automatically before scheduled rows, never twice.
+  <span id="previewLinks"></span>
   This page is only reachable from the home network and Tailscale.
 </footer>
 <script>
@@ -120,6 +121,17 @@ async function api(method, body) {
   return j;
 }
 
+function renderPreviewLinks() {
+  const box = document.getElementById("previewLinks");
+  if (!box || !state.data) return;
+  box.innerHTML = "";
+  box.append("Preview any view in the browser viewer: ");
+  (state.data.pages || []).forEach((p, i) => {
+    if (i) box.append(" \u00b7 ");
+    box.append(el("a", { href: "/viewer?screen=ale-office&page=" + encodeURIComponent(p.id), target: "_blank", title: "Open " + p.name + " (" + p.id + ") in the viewer" }, p.id.toUpperCase()));
+  });
+}
+
 function pageName(id) {
   const p = (state.data.pages || []).find(p => p.id === id);
   return p ? p.name : id;
@@ -131,6 +143,7 @@ function fmtCycle(rot) {
 }
 
 function render() {
+  renderPreviewLinks();
   const main = document.getElementById("screens");
   main.replaceChildren();
   for (const s of state.data.screens) main.append(renderScreen(s));
@@ -183,7 +196,7 @@ function renderScreen(s) {
       s.inactive.map(p => pageName(p.id) + " (" + p.id + ")" + (p.enabled ? "" : ", disabled")).join(", ")));
   }
   if (s.id === "ale-office") {
-    sec.append(el("div", { class: "inactive" }, "Rowing preview (row) is added automatically before scheduled rows."));
+    sec.append(el("div", { class: "inactive" }, "Rowing Preview (row) is also added automatically before scheduled rows, unless it is already in this rotation."));
   }
 
   const addSel = el("select", { style: "width:auto" });

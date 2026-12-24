@@ -1492,9 +1492,218 @@ def _render_h1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
 
 
 # =========================================================================
+# row: Rowing Preview (mauve) - crew conditioning / life-functions style
+# =========================================================================
+_ROW_ZONE_COL = {"green": "#8ff0b0", "amber": "#ffd98a", "red": "#ffb3b3"}
+
+
+def _row_zone_col(P: dict[str, str], c: Any) -> str:
+    return _ROW_ZONE_COL.get(str(c or ""), P["dim"])
+
+
+def _row_txt(v: Any, dflt: str = "--") -> str:
+    s = "" if v is None else str(v)
+    return s if s else dflt
+
+
+def _render_row(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
+    pal = "mauve"
+    P = PAL[pal]
+    Wd = {w["id"]: w for w in widgets}
+    img = get_background_img(pal).copy()
+    d = ImageDraw.Draw(img)
+    ink, dim, line, edge = P["ink"], P["dim"], P["line"], P["edge"]
+    reveals: list[dict] = []
+    blinks: list[dict] = []
+
+    goal = Wd.get("goal") or {}
+    gtitle = str(goal.get("title", ""))
+    # "TODAY'S SESSION \u00b7 THU 24 DEC \u00b7 08:00-08:30 CT"
+    parts = [x.strip() for x in gtitle.split("\u00b7")]
+    sess_kind = parts[0] if parts and parts[0] else "SESSION"
+    sess_when = "   \u00b7   ".join(parts[1:]) if len(parts) > 1 else ""
+    _header(
+        d, P,
+        "GAIA GARDENS  \u00b7  CREW CONDITIONING",
+        "RW 01", "ROWING PREVIEW",
+        sess_kind, _local_clock_str(tz_name),
+        left2=sess_when.replace("\u00b7", " ").replace("  ", " "),
+        right2="WHOOP  \u00b7  TRAINING PLAN",
+        reveals=reveals, blinks=blinks, seed=29,
+    )
+
+    top = 272
+
+    def section(x0: float, x1: float, title: str, t0: int = 350) -> None:
+        stext(d, (x0, top), title, F(MONO, 22), dim, 3, "lm")
+        hline(d, x0, x1, top + 22, line, 2)
+        reveals.append(_rev(x0 - 4, top - 16, x1 - x0 + 10, 44, t0, 260, 1))
+
+    def box(bx0, by0, bx1, by1, col=None) -> None:
+        d.rounded_rectangle((bx0, by0, bx1, by1), 8, outline=col or line, width=2)
+
+    # ---- Left: session ------------------------------------------------------
+    x0, x1 = 70, 900
+    section(x0, x1, "NEXT SESSION" if sess_kind.startswith("NEXT") else "SESSION PLAN")
+    name = _row_txt((Wd.get("g1") or {}).get("text"))
+    nsize = 52 if len(name) <= 20 else (42 if len(name) <= 26 else 32)
+    stext(d, ((x0 + x1) / 2, 336), name, F(ALDRICH, nsize), "#ffe2a6", 8 if nsize > 32 else 4, "mm")
+    reveals.append(_rev(x0 - 4, 306, x1 - x0 + 8, 62, 600, 300, 1))
+    chk = _row_txt((Wd.get("g2") or {}).get("text"), "")
+    if chk:
+        stext(d, ((x0 + x1) / 2, 386), chk, F(MONO, 22), ink, 4, "mm")
+    reveals.append(_rev(x0 - 4, 370, x1 - x0 + 8, 32, 800, 240, 1))
+
+    gap = 16
+    half = (x1 - x0 - gap) / 2
+    for i, wid in enumerate(("a1", "a2")):
+        w = Wd.get(wid) or {}
+        bx0 = x0 + i * (half + gap)
+        bx1 = bx0 + half
+        by0, by1 = 412, 524
+        col = _row_zone_col(P, w.get("color")) if w.get("state") == "on" else dim
+        box(bx0, by0, bx1, by1, col if w.get("state") == "on" else None)
+        stext(d, ((bx0 + bx1) / 2, by0 + 34), _row_txt(w.get("text"), ""), F(ALDRICH, 20), dim, 3, "mm")
+        t2 = _row_txt(w.get("text2"))
+        stext(d, ((bx0 + bx1) / 2, by0 + 78), t2, F(MONOB, 32 if len(t2) <= 14 else 24), col, 2, "mm")
+        reveals.append(_rev(bx0 - 2, by0 - 2, bx1 - bx0 + 4, by1 - by0 + 4, 950 + i * 120, 240, 1))
+
+    warm = _row_txt((Wd.get("g3") or {}).get("text"), "")
+    if warm:
+        lines = [warm] if len(warm) <= 44 else wrap(warm, 44)[:2]
+        size = 22 if len(lines) == 1 else 20
+        for li, ln in enumerate(lines):
+            ly = 556 if len(lines) == 1 else 545 + li * 25
+            stext(d, ((x0 + x1) / 2, ly), ln, F(MONO, size), ink, 2, "mm")
+        reveals.append(_rev(x0 - 4, 530, x1 - x0 + 8, 52, 1180, 240, 1))
+
+    a3 = Wd.get("a3") or {}
+    ry0, ry1 = 590, 706
+    rcol = _row_zone_col(P, a3.get("color")) if a3.get("state") == "on" else dim
+    box(x0, ry0, x1, ry1, rcol if a3.get("state") == "on" else None)
+    stext(d, ((x0 + x1) / 2, ry0 + 34), _row_txt(a3.get("text"), "RECOVERY"), F(ALDRICH, 20), dim, 4, "mm")
+    rtxt = _row_txt(a3.get("text2"))
+    rbox = plate_label(d, (x0 + x1) / 2, ry0 + 80, rtxt, F(ALDRICH, 34), P["plate"], P["ptxt"], sp=6, padx=24, pady=4)
+    reveals.append(_rev(x0 - 2, ry0 - 2, x1 - x0 + 4, ry1 - ry0 + 4, 1300, 260, 1))
+    blinks.append(_blk(rbox, 1600, 1400, 5200, 500, 25, 33))
+
+    # ---- Right: latest WHOOP ------------------------------------------------
+    rx0, rx1 = 980, 1850
+    rdy = Wd.get("rdy") or {}
+    section(rx0, rx1, str(rdy.get("title") or "LATEST WHOOP").replace("\u00b7", "  "))
+    vgap = 16
+    vw = (rx1 - rx0 - vgap) / 2
+    cells = (("v1", 0, 0), ("v2", 1, 0), ("v3", 0, 1), ("v4", 1, 1))
+    for k, (wid, cx, cy) in enumerate(cells):
+        w = Wd.get(wid) or {}
+        bx0 = rx0 + cx * (vw + vgap)
+        bx1 = bx0 + vw
+        by0 = 310 + cy * 204
+        by1 = by0 + 188
+        box(bx0, by0, bx1, by1)
+        stext(d, ((bx0 + bx1) / 2, by0 + 28), str(w.get("title", "")), F(ALDRICH, 20), dim, 4, "mm")
+        val = _row_txt(w.get("value"))
+        unit = str(w.get("unit", ""))
+        vcol = _row_zone_col(P, w.get("color")) if wid == "v1" else (dim if val == "--" else ink)
+        vf = F(MONOB, 72)
+        tw = d.textlength(val, font=vf)
+        uf = F(ALDRICH, 22)
+        uw = spaced_len(d, unit, uf, 2) + 12 if unit else 0
+        vx = (bx0 + bx1) / 2 - (tw + uw) / 2
+        d.text((vx, by0 + 100), val, font=vf, fill=vcol, anchor="lm")
+        if unit:
+            stext(d, (vx + tw + 12, by0 + 112), unit, uf, dim, 2, "lm")
+        sub = str(w.get("sub") or "")
+        if sub:
+            scol = _row_zone_col(P, w.get("sub_color")) if wid == "v1" else dim
+            stext(d, ((bx0 + bx1) / 2, by1 - 26), sub.replace("\u00b7", "  "), F(MONO, 22), scol, 3, "mm")
+        reveals.append(_rev(bx0 - 2, by0 - 2, vw + 4, by1 - by0 + 4, 650 + k * 140, 260, 1))
+
+    # ---- Bottom left: recent rows ------------------------------------------
+    tbl = Wd.get("rows") or {}
+    bx0_, bx1_ = 70, 1100
+    btop = 748
+    stext(d, (bx0_, btop), str(tbl.get("title") or "RECENT ROWS"), F(MONO, 22), dim, 3, "lm")
+    hline(d, bx0_, bx1_, btop + 22, line, 2)
+    reveals.append(_rev(bx0_ - 4, btop - 16, bx1_ - bx0_ + 10, 44, 1500, 260, 1))
+    cols = tbl.get("columns") or []
+    # column right edges spread across the panel; first column left aligned
+    n = max(1, len(cols))
+    # DATE START DURATION AVG HR MAX HR STRAIN: spread so DATE and START do not crowd
+    fr = [0.0, 0.20, 0.42, 0.62, 0.81, 1.0]
+    if n == 6:
+        xs = [bx0_ + (bx1_ - bx0_) * f for f in fr]
+    else:
+        xs = [bx0_ + (bx1_ - bx0_) * (i / (n - 1)) if n > 1 else bx0_ for i in range(n)]
+    hy = btop + 50
+    for i, c in enumerate(cols):
+        if i == 0:
+            stext(d, (xs[i], hy), str(c.get("title", "")), F(MONO, 19), dim, 2, "lm")
+        else:
+            stext(d, (xs[i], hy), str(c.get("title", "")), F(MONO, 19), dim, 2, "rm")
+    reveals.append(_rev(bx0_ - 4, hy - 16, bx1_ - bx0_ + 10, 32, 1650, 220, 1))
+    trows = tbl.get("rows") or []
+    pitch = 40
+    y = hy + 44
+    for j, r in enumerate(trows[:5]):
+        cells_ = r.get("cells") or {}
+        for i, c in enumerate(cols):
+            cell = cells_.get(c.get("key")) or {}
+            t = _row_txt(cell.get("t"), "")
+            cc = str(cell.get("c", ""))
+            col = {"cyan": ink, "amber": "#ffe2a6", "green": "#8ff0b0", "red": "#ffb3b3"}.get(cc, ink)
+            fnt = F(MONOB if c.get("key") == "d" else MONO, 28)
+            if i == 0:
+                stext(d, (xs[i], y), t, fnt, col, 2, "lm")
+            else:
+                stext(d, (xs[i], y), t, fnt, col, 2, "rm")
+        if j < len(trows[:5]) - 1:
+            d.line((bx0_, y + pitch / 2, bx1_, y + pitch / 2), fill=edge, width=1)
+        reveals.append(_rev(bx0_ - 4, y - pitch / 2 + 2, bx1_ - bx0_ + 10, pitch - 4, 1760 + j * 110, 200, 1))
+        y += pitch
+    if not trows:
+        stext(d, (bx0_, y), "NO ROWS RECORDED", F(MONO, 26), dim, 3, "lm")
+        reveals.append(_rev(bx0_ - 4, y - 18, bx1_ - bx0_ + 10, 36, 1760, 200, 1))
+
+    # ---- Bottom right: 7-day recovery chart ---------------------------------
+    ch = Wd.get("rec") or {}
+    cx0, cx1 = 1180, 1850
+    stext(d, (cx0, btop), str(ch.get("title") or "RECOVERY  LAST 7 DAYS").replace("\u00b7", " "), F(MONO, 22), dim, 3, "lm")
+    hline(d, cx0, cx1, btop + 22, line, 2)
+    reveals.append(_rev(cx0 - 4, btop - 16, cx1 - cx0 + 10, 44, 1500, 260, 1))
+    bars = ch.get("bars") or []
+    base_y = 968
+    chart_top = 812
+    maxv = float(ch.get("max") or 100) or 100.0
+    d.line((cx0, base_y, cx1, base_y), fill=line, width=2)
+    nb = max(1, len(bars))
+    slot = (cx1 - cx0) / nb
+    bw = slot * 0.56
+    for i, b in enumerate(bars):
+        v = float(b.get("v") or 0)
+        col = _row_zone_col(P, b.get("c"))
+        mx = cx0 + slot * i + slot / 2
+        bh = (base_y - chart_top) * max(0.0, min(1.0, v / maxv))
+        if v > 0:
+            d.rectangle((mx - bw / 2, base_y - bh, mx + bw / 2, base_y), outline=col, width=2)
+            d.rectangle((mx - bw / 2 + 4, base_y - bh + 4, mx + bw / 2 - 4, base_y - 1), fill=mix(hex2rgb(col), hex2rgb(P["ctr"]), 0.55))
+            stext(d, (mx, base_y - bh - 16), str(int(round(v))), F(MONOB, 22), col, 1, "mm")
+        else:
+            stext(d, (mx, base_y - 16), "--", F(MONO, 20), dim, 1, "mm")
+        stext(d, (mx, base_y + 22), str(b.get("label", "")), F(MONO, 18), dim, 1, "mm")
+        reveals.append(_rev(int(mx - slot / 2), chart_top - 34, int(slot), int(base_y + 40 - chart_top + 34), 1700 + i * 120, 420, 2))
+
+    ft = _footer_text(Wd.get("ftr"))
+    if ft:
+        stext(d, (960, 1050), ft, F(MONO, 18), dim, 2, "mm")
+        reveals.append(_rev(300, 1032, 1320, 38, 2700, 300, 1))
+    return img, pal, reveals, blinks
+
+
+# =========================================================================
 # Public entry point + cache
 # =========================================================================
-HAL_PAGES = {"h2", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1", "h1"}
+HAL_PAGES = {"h2", "g1", "g2", "g3", "t1", "t2", "c1", "c2", "n1", "a1", "h1", "row"}
 
 # Cache rendered fg zlib bytes by (client_id, page_id) -> (raw_sig, hal_widgets, zbytes)
 _fg_cache: dict[tuple[str, str], tuple[str, list[dict], bytes]] = {}
@@ -1552,6 +1761,8 @@ def render_hal_page(
         img, pal, reveals, blinks = _render_a1(widgets, tz_name)
     elif page_id == "h1":
         img, pal, reveals, blinks = _render_h1(widgets, tz_name)
+    elif page_id == "row":
+        img, pal, reveals, blinks = _render_row(widgets, tz_name)
     else:
         return widgets, None
 
@@ -1617,7 +1828,8 @@ def get_background_png(pal: str) -> bytes:
 
 def palette_for_page(page_id: str) -> str:
     return {"h2": "teal", "g1": "blue", "g2": "blue", "g3": "royal", "t1": "mauve",
-            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red", "a1": "blue", "h1": "teal"}.get(page_id, "teal")
+            "t2": "mauve", "c1": "teal", "c2": "teal", "n1": "red", "a1": "blue", "h1": "teal",
+            "row": "mauve"}.get(page_id, "teal")
 
 
 def _fallback_page(page_id: str, client_id: str, tz_name: str) -> tuple[Image.Image, str, list[dict], list[dict]]:
@@ -1649,7 +1861,7 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
         page_id = _fp.canonical_floorplan_id(page_id)
         pal = "teal" if page_id == "h3" else "royal"
         meta = {"page_id": page_id, "palette": pal, "hash": h, "w": W, "h": H,
-                     "reveals": [{"x": 0, "y": 0, "w": W, "h": H, "t0": 0, "dur": 0, "dir": 0}],
+                     "reveals": _fp.hal_reveals("hal"),
                      "blinks": [], "hal": True}
         key = (client_id, page_id)
         if len(_png_cache) >= PNG_CACHE_MAX and key not in _png_cache:
@@ -1683,6 +1895,8 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
         img, pal, reveals, blinks = _render_a1(widgets, tz_name)
     elif page_id == "h1":
         img, pal, reveals, blinks = _render_h1(widgets, tz_name)
+    elif page_id == "row":
+        img, pal, reveals, blinks = _render_row(widgets, tz_name)
     else:
         img, pal, reveals, blinks = _fallback_page(page_id, client_id, tz_name)
 

@@ -1589,6 +1589,15 @@
       };
       rotBtnsEl.appendChild(b);
     });
+    // Views that are not in this screen's rotation (e.g. Rowing Preview) can still be
+    // opened manually with ?page=<id>; show a HOLD button for the one being viewed.
+    if (pinnedPageParam && shownId && !rotEntries.some(p => p.id === shownId)) {
+      const b = document.createElement("button");
+      b.className = "pill active";
+      b.textContent = shownId.toUpperCase();
+      b.title = shownId + " (manual preview, not in this rotation)";
+      rotBtnsEl.appendChild(b);
+    }
     updateModeBtn();
   }
 

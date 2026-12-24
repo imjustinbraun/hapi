@@ -151,7 +151,14 @@ def preview_active(client_id: str, cal, tz_name: str, now: int | None = None) ->
 def rotation_pages_for(client_id: str, base_pages, cal, tz_name: str) -> list[dict]:
     pages = [dict(p) for p in base_pages]
     if preview_active(client_id, cal, tz_name):
-        pages.append({"id": ROW_PAGE_ID, "dwell_s": 25, "enabled": True, "rotate": True})
+        # Dec 23, 2026: "row" can be configured into the rotation; never add it twice.
+        already = any(
+            isinstance(p, dict) and p.get("id") == ROW_PAGE_ID
+            and p.get("enabled", True) and p.get("rotate", False)
+            for p in pages
+        )
+        if not already:
+            pages.append({"id": ROW_PAGE_ID, "dwell_s": 25, "enabled": True, "rotate": True})
     return pages
 
 
