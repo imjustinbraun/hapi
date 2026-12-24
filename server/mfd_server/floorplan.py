@@ -776,7 +776,7 @@ def build_main_floor(mode: str, style: str, stage: int = 4) -> str:
         p.append(cam_wedge(15.2, 52.9, 15, 6.0, 75, c1, f1, a1))       # FD -> east
         p.append(txt(21.6, 54.3, "FD", 0.82, c1, "700"))
         c2, f2, a2 = camcol("west_yard")
-        p.append(cam_wedge(11.6, 53.1, 90, 5.0, 75, c2, f2, a2))       # WY -> south
+        p.append(cam_wedge(11.6, 53.1, 165, 5.0, 75, c2, f2, a2))      # WY -> west, slightly south (Justin, Dec 24, 2026)
         p.append(txt(11.6, 55.9, "WY", 0.82, c2, "700"))
         c3, f3, a3 = camcol("forest1")
         p.append(cam_wedge(-0.7, 16.2, 205, 5.0, 90, c3, f3, a3))      # F1 -> W, slightly N
@@ -1482,9 +1482,8 @@ def garage_svg(x, y, w, h, mode, style, th, stage: int = 4) -> str:
             out.append(R(gx, gy, gw_, gh_, "rgba(255,255,255,0.02)", th["wall"], 2))
         return "".join(out)
     if mode == "env":
-        out.append(T(cx, y + 78, f"{F(D['gar_t'], '.1f')}°", 38, "#48b8ff" if style == "767" else th["ink"], weight="700", anchor="middle"))
-        out.append(T(cx, y + 116, f"{F(D['gar_rh'], '.0f')}% RH · CH 4", 14, th["dim"], anchor="middle"))
-        out.append(T(cx, y + 140, f"OUT {F(D['out_temp'], '.0f')}° · {D['out_cond']}", 12, th["dim"], anchor="middle"))
+        out.append(T(cx, y + 72, f"{F(D['gar_t'], '.1f')}°", 38, "#48b8ff" if style == "767" else th["ink"], weight="700", anchor="middle"))
+        out.append(T(cx, y + 108, f"{F(D['gar_rh'], '.0f')}% RH · CH 4", 14, th["dim"], anchor="middle"))
         return "".join(out)
 
     # Perimeter: small garage outline with the two garage-mounted cameras.
@@ -1511,20 +1510,84 @@ def garage_svg(x, y, w, h, mode, style, th, stage: int = 4) -> str:
     ok_dw = D["cam_ok"].get("driveway", False)
     bd_c = fov_stroke if ok_bd else th["r"]
     dw_c = fov_stroke if ok_dw else th["r"]
-    # BD: west wall of the garage, pointing west and slightly south toward the house
-    # and over the back deck (Justin, Dec 23, 2026).
-    bdx, bdy = gx - 2, gy + gh_ * 0.5
-    out.append(px_wedge(bdx, bdy, 200, 50, 70, bd_c, fov_fill if ok_bd else "rgba(255,80,60,0.10)", ok_bd))
-    out.append(T(bdx - 4, bdy - 12, "BD", 12, bd_c, weight="700", anchor="end"))
-    # DW: on the garage, pointing south down the driveway.
-    dwx, dwy = gx + gw_ * 0.35, gy + gh_ + 2
+    # BD: SW corner of the garage, pointing south toward the house / back deck
+    # (Justin, Dec 24, 2026: "points south").
+    bdx, bdy = gx - 2, gy + gh_ + 2
+    out.append(px_wedge(bdx, bdy, 90, 46, 70, bd_c, fov_fill if ok_bd else "rgba(255,80,60,0.10)", ok_bd))
+    out.append(T(bdx, bdy + 62, "BD", 12, bd_c, weight="700", anchor="middle"))
+    # DW: on the south/SE side of the garage, pointing south down the driveway.
+    dwx, dwy = gx + gw_ * 0.74, gy + gh_ + 2
     out.append(px_wedge(dwx, dwy, 90, 46, 70, dw_c, fov_fill if ok_dw else "rgba(255,80,60,0.10)", ok_dw))
-    out.append(T(dwx + 30, dwy + 30, "DW", 12, dw_c, weight="700"))
+    out.append(T(dwx, dwy + 62, "DW", 12, dw_c, weight="700", anchor="middle"))
     out.append(T(x + 14, y + h - 40, "BD", 12, bd_c, weight="700"))
-    out.append(T(x + 36, y + h - 40, "W SIDE → HOUSE / DECK", 10.5, th["dim"]))
+    out.append(T(x + 36, y + h - 40, "SOUTH → HOUSE / DECK", 10.5, th["dim"]))
     out.append(T(x + 14, y + h - 22, "DW", 12, dw_c, weight="700"))
     out.append(T(x + 36, y + h - 22, "→ SOUTH DOWN DRIVEWAY", 10.5, th["dim"]))
     out.append(T(x + w - 12, y + h - 22, f"{F(D['pwr_gar'], '.0f')} W", 13, th["g"], weight="700", anchor="end"))
+    return "".join(out)
+
+
+def _missing(v) -> bool:
+    return v is None or isinstance(v, _NA)
+
+
+def outdoor_temp_color(t, style: str) -> str:
+    """Outdoor temperature lettering: freezing -> cold -> mild -> warm -> hot."""
+    if _missing(t):
+        return "#6c8d96" if style == "767" else "#b3bce4"
+    t = float(t)
+    if style == "767":
+        if t <= 32: return "#8ff4ff"
+        if t < 50: return "#48b8ff"
+        if t < 75: return "#00e060"
+        if t < 85: return "#ffb000"
+        return "#ff5840"
+    if t <= 32: return "#c4fbff"
+    if t < 50: return "#b9e3ff"
+    if t < 75: return "#86f5b8"
+    if t < 85: return "#ffd27a"
+    return "#ff9c86"
+
+
+def outdoor_rh_color(rh, style: str) -> str:
+    """Outdoor humidity lettering: dry -> comfortable -> sticky -> very humid."""
+    if _missing(rh):
+        return "#6c8d96" if style == "767" else "#b3bce4"
+    rh = float(rh)
+    if style == "767":
+        if rh < 30: return "#ffd266"
+        if rh <= 60: return "#00e060"
+        if rh < 80: return "#ffb000"
+        return "#ff7040"
+    if rh < 30: return "#ffe08a"
+    if rh <= 60: return "#86f5b8"
+    if rh < 80: return "#ffd27a"
+    return "#ff9c6e"
+
+
+def outdoor_card(x, y, w, h, style, th, stage: int = 4) -> str:
+    """Prominent OUTDOOR temp + humidity card under the detached garage on H3 / HS 03.
+
+    Stage 2 (framing): card outline + title. Stage 3+: big color-coded readings.
+    """
+    out = [R(x, y, w, h, th["box"], th["border"], 1.5, th["rad"], "7 5")]
+    cx = x + w / 2
+    if stage >= 2:
+        out.append(T(cx, y + 24, "OUTDOOR", 14, th["c"], "Aldrich", anchor="middle", ls=2))
+    if stage < 3:
+        return "".join(out)
+    lx, rx = x + w * 0.27, x + w * 0.73
+    t, rh = D.get("out_temp"), D.get("out_hum")
+    out.append(T(lx, y + 46, "TEMP", 11, th["dim"], "Aldrich", anchor="middle", ls=1.2))
+    out.append(T(rx, y + 46, "HUMIDITY", 11, th["dim"], "Aldrich", anchor="middle", ls=1.2))
+    out.append(T(lx, y + 92, f"{F(t, '.0f')}°", 46, outdoor_temp_color(t, style), weight="700", anchor="middle"))
+    out.append(T(rx, y + 92, f"{F(rh, '.0f')}%", 46, outdoor_rh_color(rh, style), weight="700", anchor="middle"))
+    out.append(L(x + w / 2, y + 40, x + w / 2, y + 96, th["border"], 1, 0.8))
+    cond = str(D.get("out_cond") or "--")
+    if len(cond) > 16:
+        cond = cond[:15] + "…"
+    out.append(T(cx, y + 122, cond, 13, th["ink"], anchor="middle", ls=1))
+    out.append(T(cx, y + 144, f"DEW {F(D.get('out_dew'), '.0f')}° · WIND {F(D.get('out_wind'), '.0f')} mph", 11.5, th["dim"], anchor="middle"))
     return "".join(out)
 
 
@@ -1807,8 +1870,18 @@ def build_svg(mode: str, style: str, stage: int = 4) -> str:
             # leave room to the right/below the garage outline for the camera cones
             p.append(garage_svg(garage_x, garage_y, gw, gh, mode, style, th, stage=stage))
         else:
+            # H3 / HS 03: tighter garage on top, prominent OUTDOOR card beneath it,
+            # both stacked to the right of the attic and ending above the rail.
             gw2 = min(gw, 230)
-            p.append(garage_svg(garage_x + (gw - gw2) / 2, garage_y, gw2, gh, mode, style, th, stage=stage))
+            gx2 = garage_x + (gw - gw2) / 2
+            stack_top = my0 - 2
+            stack_bot = my0 + att_h + 8 - 10
+            ogap = 10
+            gar_h = 128
+            out_h = stack_bot - stack_top - gar_h - ogap
+            p.append(garage_svg(gx2, stack_top, gw2, gar_h, mode, style, th, stage=stage))
+            p.append(outdoor_card(gx2, stack_top + gar_h + ogap, gw2, out_h, style, th, stage=stage))
+
         rail_y = my0 + att_h + 8
         if mode == "env":
             p.append(rail_env(c3x, rail_y, c3w, style, th, stage=stage))
