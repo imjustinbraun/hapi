@@ -1510,17 +1510,28 @@ def garage_svg(x, y, w, h, mode, style, th, stage: int = 4) -> str:
     ok_dw = D["cam_ok"].get("driveway", False)
     bd_c = fov_stroke if ok_bd else th["r"]
     dw_c = fov_stroke if ok_dw else th["r"]
-    # BD: SW corner of the garage, pointing south toward the house / back deck
-    # (Justin, Dec 24, 2026: "points south").
-    bdx, bdy = gx - 2, gy + gh_ + 2
-    out.append(px_wedge(bdx, bdy, 90, 46, 70, bd_c, fov_fill if ok_bd else "rgba(255,80,60,0.10)", ok_bd))
-    out.append(T(bdx, bdy + 62, "BD", 12, bd_c, weight="700", anchor="middle"))
-    # DW: on the south/SE side of the garage, pointing south down the driveway.
-    dwx, dwy = gx + gw_ * 0.74, gy + gh_ + 2
+    # BD: west wall of the garage near the NW (back) corner, pointing SSW toward the
+    # house / back deck (Justin, Dec 24, 2026: mounted on the west side towards the
+    # north corner, pointed mostly south but could go west a little).
+    bdx, bdy = gx - 2, gy + gh_ * 0.25
+    # 70 deg FOV centred on 110 deg (SSW); the east edge runs straight down the west
+    # wall line so the cone never spills into the garage box.
+    bd_rad = 50
+    bd_fill = fov_fill if ok_bd else "rgba(255,80,60,0.10)"
+    bd_dash = "" if ok_bd else ' stroke-dasharray="6 4"'
+    bd_ex = bdx + bd_rad * math.cos(math.radians(145))
+    bd_ey = bdy + bd_rad * math.sin(math.radians(145))
+    out.append(f'<path d="M {bdx:.1f} {bdy:.1f} L {gx:.1f} {bdy + bd_rad:.1f} '
+               f'A {bd_rad:.1f} {bd_rad:.1f} 0 0 1 {bd_ex:.1f} {bd_ey:.1f} Z" '
+               f'fill="{bd_fill}" stroke="{bd_c}" stroke-width="1.4"{bd_dash}/>'
+               f'<circle cx="{bdx:.1f}" cy="{bdy:.1f}" r="5" fill="{bd_c}"/>')
+    out.append(T(bdx - 9, bdy - 8, "BD", 12, bd_c, weight="700", anchor="end"))
+    # DW: centred on the south wall of the garage, pointing south down the driveway.
+    dwx, dwy = gx + gw_ * 0.5, gy + gh_ + 2
     out.append(px_wedge(dwx, dwy, 90, 46, 70, dw_c, fov_fill if ok_dw else "rgba(255,80,60,0.10)", ok_dw))
     out.append(T(dwx, dwy + 62, "DW", 12, dw_c, weight="700", anchor="middle"))
     out.append(T(x + 14, y + h - 40, "BD", 12, bd_c, weight="700"))
-    out.append(T(x + 36, y + h - 40, "SOUTH → HOUSE / DECK", 10.5, th["dim"]))
+    out.append(T(x + 36, y + h - 40, "NW CORNER → SSW / DECK", 10.5, th["dim"]))
     out.append(T(x + 14, y + h - 22, "DW", 12, dw_c, weight="700"))
     out.append(T(x + 36, y + h - 22, "→ SOUTH DOWN DRIVEWAY", 10.5, th["dim"]))
     out.append(T(x + w - 12, y + h - 22, f"{F(D['pwr_gar'], '.0f')} W", 13, th["g"], weight="700", anchor="end"))
