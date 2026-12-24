@@ -62,8 +62,11 @@ DOOR_CHANGE_WINDOW_S = 10 * 60  # DOOR UNLOCKED rows clear this long after the l
                                 # (Dec 22, 2026, Justin: door unlock/lock changes clear after 10 min)
 GROUP_GAP_S = 120
 
-PM25_CAUTION = 50.0
-PM25_WARNING = 200.0
+PM25_CAUTION = 35.0          # EPA 24-hr / USG standard; matches HA hvac_pm25_pause_ug
+PM25_CAUTION_CLEAR = 20.0    # hysteresis clear; matches HA hvac_pm25_resume_ug
+PM25_WARNING = 75.0          # serious smoke spike (Dec 24: LR 110, Office 212 vs 50 stove puff)
+PM25_WARNING_CLEAR = 60.0    # hysteresis step-down from Warning to Caution
+_pm25_level: dict[str, int] = {}
 CO2_WARNING_PPM = 2000.0       # "CO2 beyond safe": sustained at or above this
 CO2_CLEAR_PPM = 1800.0
 FREEZE_F = 32.0
@@ -749,10 +752,18 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
         v = store.get_float(eid) if store is not None else None
         if v is None:
             continue
-        if v > PM25_WARNING:
-            items.append(Item(f"pm25_warn:{eid}", 3, f"AIR QUALITY: {room} PM2.5 {round(v)} UG/M3", "HOME", "NOW", now, "ha"))
-        elif v > PM25_CAUTION:
-            items.append(Item(f"pm25_caut:{eid}", 2, f"AIR QUALITY: {room} PM2.5 {round(v)} UG/M3", "HOME", "NOW", now, "ha"))
+        prev = _pm25_level.get(eid, 0)
+        if v >= PM25_WARNING or (prev == 3 and v >= PM25_WARNING_CLEAR):
+            lv = 3
+        elif v >= PM25_CAUTION or (prev >= 2 and v >= PM25_CAUTION_CLEAR):
+            lv = 2
+        else:
+            lv = 0
+        _pm25_level[eid] = lv
+        if lv == 3:
+            items.append(Item(f"pm25_warn:{eid}", 3, f"PM2.5 WARNING: {room} {round(v)} UG/M3", "HOME", "NOW", now, "ha", category="HOME"))
+        elif lv == 2:
+            items.append(Item(f"pm25_caut:{eid}", 2, f"PM2.5 CAUTION: {room} {round(v)} UG/M3", "HOME", "NOW", now, "ha", category="HOME"))
 
     hist = history if history is not None else HISTORY
     events = list(hist.events) if hist is not None else []
@@ -1074,10 +1085,32 @@ async def track_loop(server) -> None:
         await asyncio.sleep(TRACK_TICK_S)
 
 
+def is_flashing_item(it: Item) -> bool:
+    """Rows that flash ECAM-style on N1: all Level 3 warnings plus PM2.5 Level 2 cautions."""
+    return it.level == 3 or it.id.startswith("pm25_caut:")
+
+
+def pm25_alert_snapshot(store, cal, trello, tz_name) -> tuple[dict[str, int], str]:
+    """Return ({sensor_eid: level}, summary) for visible (not silenced/dismissed) PM2.5 alerts."""
+    shown, _ = visible_items(collect(store, cal, trello, tz_name))
+    levels: dict[str, int] = {}
+    parts: list[str] = []
+    for it in shown:
+        if it.id.startswith("pm25_warn:"):
+            eid = it.id.split(":", 1)[1]
+            levels[eid] = 3
+            parts.append(it.text)
+        elif it.id.startswith("pm25_caut:"):
+            eid = it.id.split(":", 1)[1]
+            levels[eid] = max(levels.get(eid, 0), 2)
+            parts.append(it.text)
+    return levels, "; ".join(parts)
+
+
 def flashing_active(store, cal, trello, tz_name) -> bool:
     try:
         shown, _ = visible_items(collect(store, cal, trello, tz_name))
-        return any(it.level == 3 for it in shown)
+        return any(is_flashing_item(it) for it in shown)
     except Exception:
         return False
 

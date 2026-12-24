@@ -60,6 +60,13 @@ class MFDServer:
         self.notif_history = notif_mod.EventHistory(config.ha_url, config.ha_token)
         notif_mod.HISTORY = self.notif_history
         self._flash_off = False
+        self._pm25_prev_levels: dict[str, int] = {}
+        self._pm25_init_done = False
+        self._pm25_alert_seq = 0
+        self._pm25_alert_info: dict = {
+            "seq": 0, "active": False, "level": 0,
+            "page_id": notif_mod.PAGE_ID, "hold_s": 0, "summary": "", "ts": 0,
+        }
         self.ha_silence = notif_mod.HASilenceSync(self.store, config.ha_url, config.ha_token)
         notif_mod.HA_SYNC = self.ha_silence
         self.clients: dict[str, ClientSession] = {}
@@ -203,14 +210,90 @@ class MFDServer:
             except Exception as exc:
                 log.warning("Detections paging broadcast failed: %s", exc)
 
+    async def jump_clients_to_n1(self, level: int, summary: str, hold_s: int = 60) -> list[str]:
+        """Immediately jump every connected carousel containing n1 to n1 on PM2.5 escalation."""
+        self._pm25_alert_seq += 1
+        self._pm25_alert_info = {
+            "seq": self._pm25_alert_seq,
+            "active": True,
+            "level": level,
+            "page_id": notif_mod.PAGE_ID,
+            "hold_s": hold_s,
+            "summary": summary,
+            "ts": int(time.time()),
+        }
+        jumped: list[str] = []
+        for cid, sess in list(self.clients.items()):
+            if sess.ws.closed:
+                continue
+            rot_pids = {pid for pid, _ in (sess.sent_rotation or ())}
+            if notif_mod.PAGE_ID not in rot_pids:
+                continue
+            # Do not interrupt an active workout rowing slide on ale-office.
+            showing = sess.last_status.get("page_id") or sess.current_page
+            if showing == ROW_PAGE_ID and sess.row_in_rotation:
+                continue
+            try:
+                self._flash_off = False
+                notif_mod.FLASH_OFF = False
+                title, widgets = await self._build_page_for_client(notif_mod.PAGE_ID, cid)
+                rev = sess.page_revs.get(notif_mod.PAGE_ID, 0) + 1
+                sess.page_revs[notif_mod.PAGE_ID] = rev
+                sess.page_cache[notif_mod.PAGE_ID] = widgets
+                sess.current_page = notif_mod.PAGE_ID
+                await sess.ws.send_json(msg_page(notif_mod.PAGE_ID, rev, title, widgets))
+                await sess.ws.send_json(msg_goto(notif_mod.PAGE_ID, hold_s))
+                jumped.append(cid)
+            except Exception as exc:
+                log.warning("jump_clients_to_n1 %s failed: %s", cid, exc)
+        if jumped:
+            log.info("PM2.5 ECAM L%d jump -> n1 (hold=%ds) on %s: %s", level, hold_s, jumped, summary)
+        return jumped
+
+    async def handle_sound(self, request: web.Request) -> web.Response:
+        """Serve allowlisted ECAM chime WAVs to LAN/tailnet speakers (e.g. Google Cast)."""
+        from pathlib import Path as _Path
+        from .configurator import _ip_allowed, _host_allowed
+        if not _ip_allowed(request) or not _host_allowed(request):
+            return web.Response(status=403, text="forbidden\n")
+        name = request.match_info["name"]
+        if name not in ("ecam_caution.wav", "ecam_warning.wav"):
+            return web.Response(status=404, text="not found\n")
+        sound_path = _Path(__file__).with_name("sounds") / name
+        if not sound_path.is_file():
+            return web.Response(status=404, text="sound missing\n")
+        return web.FileResponse(sound_path, headers={"Content-Type": "audio/wav", "Cache-Control": "public, max-age=3600"})
+
     async def _notif_flash_loop(self) -> None:
-        """Level 3 rows on n1 flash: the installed clients redraw only on updates (or every
-        5 s), so while a display is showing n1 with an active level 3 item, rebuild n1
-        every second with the level 3 rows alternately hidden."""
+        """Flash active Level 3 warnings & PM2.5 Level 2 cautions on n1 every second, and
+        immediately jump carousels containing n1 whenever a PM2.5 sensor newly escalates."""
         while True:
             now = time.time()
             await asyncio.sleep(notif_mod.FLASH_PERIOD_S - (now % notif_mod.FLASH_PERIOD_S) + 0.02)
             try:
+                # Track PM2.5 escalations even if no client is currently showing n1.
+                levels, summary = notif_mod.pm25_alert_snapshot(
+                    self.store, self.cal, self.trello, self.config.tz_name
+                )
+                if not self._pm25_init_done:
+                    if self.store.connected or levels:
+                        self._pm25_prev_levels = dict(levels)
+                        self._pm25_init_done = True
+                        self._pm25_alert_info["active"] = bool(levels)
+                        if levels:
+                            self._pm25_alert_info["level"] = max(levels.values())
+                            self._pm25_alert_info["summary"] = summary
+                else:
+                    escalated = [lv for eid, lv in levels.items() if lv > self._pm25_prev_levels.get(eid, 0)]
+                    self._pm25_prev_levels = dict(levels)
+                    self._pm25_alert_info["active"] = bool(levels)
+                    if escalated:
+                        max_lv = max(escalated)
+                        await self.jump_clients_to_n1(max_lv, summary, 60 if max_lv >= 3 else 45)
+                    elif not levels and self._pm25_alert_info.get("level", 0) != 0:
+                        self._pm25_alert_info["level"] = 0
+                        self._pm25_alert_info["summary"] = ""
+
                 # Displays whose rotation contains n1 (status page_id is only sent every 30 s).
                 viewers = [v for v in self.clients.values()
                            if not v.ws.closed and (notif_mod.PAGE_ID in {pid for pid, _ in (v.sent_rotation or ())}
@@ -609,6 +692,7 @@ class MFDServer:
         app.router.add_get("/ws", self.handle_ws)
         app.router.add_get("/hal/bg/{palette}", self.handle_hal_bg)
         app.router.add_get("/hal/fg/{client_id}/{page_id}", self.handle_hal_fg)
+        app.router.add_get("/sounds/{name}", self.handle_sound)
         from .configurator import workout_get_handler, workout_post_handler
         app.router.add_get("/api/ale-office/workout", workout_get_handler(self))
         app.router.add_post("/api/ale-office/workout", workout_post_handler(self))

@@ -1123,12 +1123,46 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
     pitch = 37
     for i, r in enumerate(rows[:18]):
         c = r.get("cells") or {}
-        lvl = str((c.get("lvl") or {}).get("t", "ADVS")).upper()
+        f_off = bool(r.get("flash_off"))
+        f_kind = str(r.get("flash_kind") or "")
+        is_pm25 = f_kind in ("pm25_warn", "pm25_caut")
+        lvl_raw = str((c.get("lvl") or {}).get("t", "")).upper()
+        lvl = lvl_raw if lvl_raw else ("WARN" if f_kind == "pm25_warn" else ("CAUT" if f_kind == "pm25_caut" else "ADVS"))
+
+        # ECAM-style row highlight band for flashing PM2.5 caution/warning alerts
+        if is_pm25:
+            rbox = (int(x0 - 10), int(yy - 18), int(x1 + 10), int(yy + 18))
+            if f_kind == "pm25_warn":
+                if not f_off:
+                    d.rounded_rectangle(rbox, 5, fill="#3c0e11", outline="#ff4a4a", width=2)
+                else:
+                    d.rounded_rectangle(rbox, 5, outline="#6e2326", width=1)
+            else:
+                if not f_off:
+                    d.rounded_rectangle(rbox, 5, fill="#362409", outline="#ffb028", width=2)
+                else:
+                    d.rounded_rectangle(rbox, 5, outline="#6b4b16", width=1)
+
         stext(d, (x0, yy), f"{i + 1:02d}", F(MONO, 23), dim, 2, "lm")
         fnt = F(ALDRICH, 19)
         pw = spaced_len(d, lvl, fnt, 3) + 20
         lbox = (int(x0 + 70), int(yy - 15), int(x0 + 70 + pw), int(yy + 15))
-        if lvl == "ADVS":
+        if is_pm25:
+            if f_kind == "pm25_warn":
+                if not f_off:
+                    d.rounded_rectangle(lbox, 5, fill="#ff4a4a")
+                    stext(d, (x0 + 80, yy), lvl, fnt, "#140606", 3, "lm")
+                else:
+                    d.rounded_rectangle(lbox, 5, outline="#8a3030", width=2)
+                    stext(d, (x0 + 80, yy), lvl, fnt, "#a05555", 3, "lm")
+            else:
+                if not f_off:
+                    d.rounded_rectangle(lbox, 5, fill="#ffb028")
+                    stext(d, (x0 + 80, yy), lvl, fnt, "#1a1104", 3, "lm")
+                else:
+                    d.rounded_rectangle(lbox, 5, outline="#8a601b", width=2)
+                    stext(d, (x0 + 80, yy), lvl, fnt, "#a37b36", 3, "lm")
+        elif lvl == "ADVS":
             d.rounded_rectangle(lbox, 5, outline=line, width=2)
             stext(d, (x0 + 80, yy), lvl, fnt, ink, 3, "lm")
         else:
@@ -1140,7 +1174,7 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
         # reads differently from the filled/!outlined LVL severity badge.
         cc = c.get("cat") or {}
         cat_t = str(cc.get("t", "")).upper()
-        if cat_t and (c.get("lvl") or {}).get("c") != "black":
+        if cat_t and ((c.get("lvl") or {}).get("c") != "black" or is_pm25):
             rgb = cc.get("rgb")
             cat_col = "#{:02x}{:02x}{:02x}".format(*(int(v) for v in rgb)) if isinstance(rgb, (list, tuple)) and len(rgb) == 3 else ink
             cfnt = F(ALDRICH, 16)
@@ -1150,12 +1184,19 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
             stext(d, ((cbox[0] + cbox[2]) / 2, yy), cat_t, cfnt, cat_col, 2, "mm")
 
         item_t = str((c.get("item") or {}).get("t", "")).upper()[:40]
-        stext(d, (x0 + 350, yy), item_t, F(MONO, 22), ink, 1, "lm")
+        if is_pm25:
+            if f_kind == "pm25_warn":
+                item_col = "#ffd6d6" if not f_off else "#b07a7a"
+            else:
+                item_col = "#ffe6b3" if not f_off else "#a88d5c"
+        else:
+            item_col = ink
+        stext(d, (x0 + 350, yy), item_t, F(MONO, 22), item_col, 1, "lm")
         who_cell = c.get("who") or {}
         who = str(who_cell.get("t", "")).upper()
         # FOR chips in the exact canonical person/bot colours (Dec 23, 2026, Justin),
         # same outlined style as the standard N1. Colours come from pages.n1_for_parts.
-        if who and who_cell.get("c") != "black":
+        if who and (who_cell.get("c") != "black" or is_pm25):
             parts = who_cell.get("parts")
             if not (isinstance(parts, list) and parts):
                 rgb0 = who_cell.get("rgb")
@@ -1172,7 +1213,7 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
                     stext(d, (cx, yy), name, F(ALDRICH, 18), dim, 3, "lm")
                     cx += spaced_len(d, name, F(ALDRICH, 18), 3) + 12
         wc = c.get("when") or {}
-        wcol = "#ffd9a0" if wc.get("c") == "amber" else ink
+        wcol = item_col if is_pm25 else ("#ffd9a0" if wc.get("c") == "amber" else ink)
         stext(d, (x1, yy), str(wc.get("t", "")).upper(), F(MONO, 21), wcol, 1, "rm")
         reveals.append(_rev(x0 - 4, yy - 17, x1 - x0 + 10, 35, 650 + i * 160, 200, 1))
         yy += pitch

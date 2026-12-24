@@ -267,7 +267,15 @@ def setup_screensaver(app: web.Application, server) -> None:
         setup = request.match_info["setup"].lower()
         if setup not in rot.SCREENSAVER_SETUPS:
             return _json({"error": "unknown setup"}, status=404)
-        return _json(setup_config(setup))
+        data = setup_config(setup)
+        info = getattr(server, "_pm25_alert_info", None)
+        if isinstance(info, dict):
+            data["alert_jump"] = dict(info)
+        return _json(data)
+
+    async def alert_status(request: web.Request) -> web.Response:
+        info = getattr(server, "_pm25_alert_info", None) or {"seq": 0, "active": False, "level": 0}
+        return _json(dict(info))
 
     async def page_meta(request: web.Request) -> web.Response:
         cid = request.match_info["client_id"]
@@ -400,6 +408,7 @@ def setup_screensaver(app: web.Application, server) -> None:
     app.router.add_get("/hal/screensaver", redirect)
     app.router.add_get("/hal/screensaver/", index)
     app.router.add_get("/hal/screensaver/config/{setup}", config)
+    app.router.add_get("/hal/screensaver/alert.json", alert_status)
     app.router.add_get("/hal/screensaver/page/{client_id}/{page_id}.json", page_meta)
     app.router.add_get("/hal/screensaver/fg/{client_id}/{page_id}.png", fg_png)
     app.router.add_get("/hal/screensaver/bg/{palette}.png", bg_png)

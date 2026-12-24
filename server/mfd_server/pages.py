@@ -2055,11 +2055,25 @@ def build_page_n1(
     rows = []
     for it in view:
         lc = level_color[it.level]
-        blank = it.level == 3 and flash_off
-        c_lvl = "black" if blank else lc
-        c_item = "black" if blank else ("red" if it.level == 3 else "white")
-        c_who = "black" if blank else "gray"
-        c_when = "black" if blank else (lc if it.level >= 2 else "amber")
+        is_pm25 = it.id.startswith(("pm25_warn:", "pm25_caut:"))
+        is_flash = notif.is_flashing_item(it)
+        blank = is_flash and flash_off and not is_pm25
+        pm_dim = is_pm25 and is_flash and flash_off
+        c_lvl = "black" if (blank or pm_dim) else lc
+        if is_pm25:
+            c_item = "gray" if pm_dim else lc
+            c_who = "gray"
+            c_when = "gray" if pm_dim else lc
+            if pm_dim:
+                lvl_cell = {"t": "", "c": "black"}
+            else:
+                badge_rgb = [255, 68, 68] if it.level == 3 else [255, 176, 32]
+                lvl_cell = {"t": level_name[it.level], "c": lc, "chip": True, "rgb": badge_rgb}
+        else:
+            c_item = "black" if blank else ("red" if it.level == 3 else "white")
+            c_who = "black" if blank else "gray"
+            c_when = "black" if blank else (lc if it.level >= 2 else "amber")
+            lvl_cell = {"t": level_name[it.level], "c": c_lvl}
         # Domain category chip (Dec 22, 2026): independent of the LVL severity column.
         # "chip"/"rgb" are drawn as a coloured outline chip by client >= 0.4.2 and the
         # browser viewer; older clients show the code as plain text in the nearest
@@ -2082,13 +2096,21 @@ def build_page_n1(
                 who_cell["parts"] = [{"t": n, "rgb": list(c) if c else None} for n, c in who_parts]
         else:
             who_cell = {"t": _fit(it.who, 10), "c": c_who}
-        rows.append({"cells": {
-            "lvl": {"t": level_name[it.level], "c": c_lvl},
+        row_obj = {"cells": {
+            "lvl": lvl_cell,
             "cat": cat_cell,
             "item": {"t": _fit(it.text, 36), "c": c_item},
             "who": who_cell,
             "when": {"t": _fit(it.when, 17), "c": c_when},
-        }})
+        }}
+        if is_flash:
+            row_obj["flash"] = True
+            row_obj["flash_off"] = flash_off
+            if is_pm25:
+                row_obj["flash_kind"] = "pm25_warn" if it.level == 3 else "pm25_caut"
+            else:
+                row_obj["flash_kind"] = "warn"
+        rows.append(row_obj)
     if not shown:
         rows.append({"cells": {
             "lvl": {"t": "", "c": "gray"},
