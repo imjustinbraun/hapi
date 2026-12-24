@@ -393,8 +393,13 @@ def setup_viewer(app: web.Application, server) -> None:
         style = request.query.get("s")
         party = party_mode.is_enabled() if style not in ("767", "hal") else style == "hal"
         try:
+            stage = int(request.query.get("stage", "4"))
+        except ValueError:
+            stage = 4
+        stage = max(1, min(4, stage))
+        try:
             png, h = await asyncio.to_thread(
-                floorplan.render_png, pid, server.store, party, server.config.tz_name)
+                floorplan.render_png_stage, pid, server.store, party, stage, server.config.tz_name)
         except Exception:
             return web.Response(status=503, text="floorplan unavailable" + chr(10))
         return web.Response(body=png, content_type="image/png", headers={"Cache-Control": "no-store"})

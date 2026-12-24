@@ -1376,7 +1376,7 @@
     img.src = url;
     // Bound the cache; never drop a frame that is currently the shown one.
     const keys = Object.keys(fpImages);
-    if (keys.length > 12) {
+    if (keys.length > 24) {
       const drop = keys.filter(k => fpImages[k].img !== fpShown[fpKeyOf(k)])
                        .sort((a, b) => fpImages[a].at - fpImages[b].at)[0];
       if (drop) delete fpImages[drop];
@@ -1405,19 +1405,100 @@
   // background), so switching to h3/h4 never waits on a download.
   function fpPreloadFromPage(pageMsg) {
     const w = floorplanWidget(pageMsg);
-    if (w) fpPreload(w.png_url);
+    if (!w) return;
+    fpPreload(w.png_url);
+    if (Array.isArray(w.stages)) {
+      for (const st of w.stages) {
+        if (st && st.url) fpPreload(st.url);
+      }
+    }
   }
 
   let fpEverPainted = false;
+  let fpActivePageKey = null;
+  let fpAnim = null; // { pageKey, startMs, stages, raf }
+  function fpStopAnim() {
+    if (fpAnim && fpAnim.raf) cancelAnimationFrame(fpAnim.raf);
+    fpAnim = null;
+  }
+  function fpDrawStaged(halW) {
+    const pageKey = fpKeyOf(halW.png_url);
+    const stages = Array.isArray(halW.stages) ? halW.stages : null;
+    if (!stages || stages.length < 2) {
+      fpStopAnim();
+      return drawFloorplanImage(halW.png_url);
+    }
+    // Preload every stage image (so switching in plays cleanly).
+    const entries = stages.map(st => ({ st, entry: fpPreload(st.url) }));
+    const samePage = (fpActivePageKey === pageKey);
+    // Periodic live data refresh on the SAME floorplan: NEVER replay stages (zero flicker).
+    if (samePage && !fpAnim) {
+      return drawFloorplanImage(halW.png_url);
+    }
+    // Start a fresh 4-stage component build animation on page entry!
+    if (!samePage) {
+      fpStopAnim();
+      fpAnim = { pageKey, startMs: performance.now(), stages: entries, raf: 0 };
+      const tick = () => {
+        if (!fpAnim || fpAnim.pageKey !== pageKey) return;
+        const el = performance.now() - fpAnim.startMs;
+        const list = fpAnim.stages;
+        const last = list[list.length - 1];
+        const doneAt = (last.st.t0 || 0) + (last.st.fade || 0);
+        // Find the highest stage whose t0 <= el and whose image is decoded.
+        let idx = -1;
+        for (let i = 0; i < list.length; i++) {
+          if (el >= (list[i].st.t0 || 0) && list[i].entry.ok) idx = i;
+        }
+        if (idx >= 0) {
+          const cur = list[idx];
+          const prev = idx > 0 && list[idx - 1].entry.ok ? list[idx - 1] : null;
+          const fade = Math.max(0, cur.st.fade || 0);
+          const dt = el - (cur.st.t0 || 0);
+          ctx.globalAlpha = 1;
+          if (prev && fade > 0 && dt < fade) {
+            const p = Math.max(0, Math.min(1, dt / fade));
+            const ease = p * p * (3 - 2 * p);
+            ctx.drawImage(prev.entry.img, 0, 0, W, H);
+            ctx.globalAlpha = ease;
+            ctx.drawImage(cur.entry.img, 0, 0, W, H);
+            ctx.globalAlpha = 1;
+          } else {
+            ctx.drawImage(cur.entry.img, 0, 0, W, H);
+          }
+          fpEverPainted = true;
+        }
+        if (el >= doneAt && last.entry.ok) {
+          ctx.globalAlpha = 1;
+          ctx.drawImage(last.entry.img, 0, 0, W, H);
+          fpShown[pageKey] = last.entry.img;
+          fpAnim = null;
+          return;
+        }
+        fpAnim.raf = requestAnimationFrame(tick);
+      };
+      // Paint stage 1 immediately if decoded (else keep previous frame with zero black flash).
+      const firstReady = entries[0] && entries[0].entry.ok;
+      if (firstReady) {
+        ctx.globalAlpha = 1;
+        ctx.drawImage(entries[0].entry.img, 0, 0, W, H);
+        fpEverPainted = true;
+      } else if (fpShown[pageKey]) {
+        ctx.globalAlpha = 1;
+        ctx.drawImage(fpShown[pageKey], 0, 0, W, H);
+      }
+      fpAnim.raf = requestAnimationFrame(tick);
+      return firstReady || !!fpShown[pageKey];
+    }
+    return true;
+  }
   function renderPage(pageMsg, alerts) {
     const halW0 = floorplanWidget(pageMsg);
     if (halW0) {
-      // Floorplan pages: paint the decoded frame straight over the previous
-      // picture. Never clear to black first, so an update or page switch can
+      const pageKey = fpKeyOf(halW0.png_url);
+      // Floorplan pages: never clear to black first, so an update or page switch can
       // never flash black or "LOADING" while the next PNG is on its way.
-      if (!drawFloorplanImage(halW0.png_url)) {
-        // Nothing decoded yet for this floorplan (very first view only): keep
-        // whatever is on screen unless it is blank, then show the loading note.
+      if (!fpDrawStaged(halW0)) {
         if (!fpEverPainted) {
           fillRect(0, 0, W, H, COLORS.black);
           const f = nearestFace(32);
@@ -1426,9 +1507,12 @@
       } else {
         fpEverPainted = true;
       }
+      fpActivePageKey = pageKey;
       syncVideoOverlay(null);
       return;
     }
+    fpStopAnim();
+    fpActivePageKey = null;
     fillRect(0, 0, W, H, COLORS.black);
     if (!pageMsg) {
       const f = nearestFace(32);

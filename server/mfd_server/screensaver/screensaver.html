@@ -157,15 +157,26 @@ async function getBackground(pal) {
   return img;
 }
 
+async function loadStages(clientId, pageId, meta) {
+  if (!Array.isArray(meta.stages) || meta.stages.length < 2) return null;
+  const imgs = await Promise.all(meta.stages.map(st =>
+    st && st.url ? getImage(st.url, "fg:" + clientId + ":" + pageId + ":" + meta.hash + ":s" + st.stage) : Promise.resolve(null)
+  ));
+  return imgs.every(Boolean) ? imgs : null;
+}
+
 async function loadPage(clientId, pageId) {
   const meta = await getJSON("/hal/screensaver/page/" + encodeURIComponent(clientId) + "/" + encodeURIComponent(pageId) + ".json",
                              "meta:" + clientId + ":" + pageId);
   if (!meta) return null;
-  const fg = await getImage(meta.fg_url || ("/hal/screensaver/fg/" + clientId + "/" + pageId + ".png"),
-                            "fg:" + clientId + ":" + pageId + ":" + meta.hash);
-  const bg = await getBackground(meta.palette || "teal");
+  const [fg, bg, stageImgs] = await Promise.all([
+    getImage(meta.fg_url || ("/hal/screensaver/fg/" + clientId + "/" + pageId + ".png"),
+             "fg:" + clientId + ":" + pageId + ":" + meta.hash),
+    getBackground(meta.palette || "teal"),
+    loadStages(clientId, pageId, meta),
+  ]);
   if (!fg || !bg) return null;
-  return { meta, fg, bg, pageId, clientId };
+  return { meta, fg, bg, stageImgs, pageId, clientId };
 }
 
 // ---------------- HAL compositor (port of mfd_hal_draw) ----------------
@@ -179,8 +190,33 @@ function flickerLit(seed, el) {
 }
 
 function drawHal(ctx, page, el, video) {
-  const { bg, fg, meta } = page;
+  const { bg, fg, meta, stageImgs, skipReveal } = page;
   ctx.globalAlpha = 1;
+  if (skipReveal) {
+    ctx.drawImage(bg, 0, 0, W, H);
+    ctx.drawImage(fg, 0, 0, W, H);
+    return;
+  }
+  if (stageImgs && Array.isArray(meta.stages) && stageImgs.length === meta.stages.length) {
+    let idx = 0;
+    for (let i = 0; i < meta.stages.length; i++) {
+      if (el >= (meta.stages[i].t0 || 0)) idx = i;
+    }
+    const cur = meta.stages[idx];
+    const fade = Math.max(0, cur.fade || 0);
+    const dt = el - (cur.t0 || 0);
+    if (idx > 0 && fade > 0 && dt < fade) {
+      const p = Math.max(0, Math.min(1, dt / fade));
+      const ease = p * p * (3 - 2 * p);
+      ctx.drawImage(stageImgs[idx - 1], 0, 0, W, H);
+      ctx.globalAlpha = ease;
+      ctx.drawImage(stageImgs[idx], 0, 0, W, H);
+      ctx.globalAlpha = 1;
+    } else {
+      ctx.drawImage(stageImgs[idx], 0, 0, W, H);
+    }
+    return;
+  }
   ctx.drawImage(bg, 0, 0, W, H);
   for (const r of meta.reveals || []) {
     if (el < r.t0) continue;
@@ -323,7 +359,10 @@ class Bay {
     if (!meta || meta.hash === cur.meta.hash || this.page !== cur) return;
     const fg = await getImage(meta.fg_url, "fg:" + cur.clientId + ":" + cur.pageId + ":" + meta.hash);
     const bg = await getBackground(meta.palette || "teal");
-    if (fg && bg && this.page === cur) this.page = { meta, fg, bg, pageId: cur.pageId, clientId: cur.clientId };
+    if (fg && bg && this.page === cur) {
+      // Keep stageImgs undefined/same-page elapsed time past animation so live updates never re-animate or flicker.
+      this.page = { meta, fg, bg, stageImgs: null, skipReveal: true, pageId: cur.pageId, clientId: cur.clientId };
+    }
   }
   frame(now) {
     if (!this.started && !this.loading && this.rotation.length) {

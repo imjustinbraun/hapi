@@ -119,6 +119,14 @@ private struct VideoSpec: Decodable {
     var snapshot_url: String?
 }
 
+private struct StageSpec: Decodable {
+    var stage: Int?
+    var t0: Double?
+    var fade: Double?
+    var label: String?
+    var url: String?
+}
+
 private struct PageMeta: Decodable {
     var page_id: String?
     var palette: String?
@@ -126,6 +134,7 @@ private struct PageMeta: Decodable {
     var w: Double?
     var h: Double?
     var reveals: [RevealSpec]?
+    var stages: [StageSpec]?
     var blinks: [BlinkSpec]?
     var fg_url: String?
     var bg_url: String?
@@ -192,14 +201,19 @@ private final class LoadedPage {
     let meta: PageMeta
     let fg: CGImage
     let bg: CGImage
+    let stageImages: [CGImage]?
+    let skipReveal: Bool
     let fromCache: Bool
 
-    init(clientId: String, pageId: String, meta: PageMeta, fg: CGImage, bg: CGImage, fromCache: Bool) {
+    init(clientId: String, pageId: String, meta: PageMeta, fg: CGImage, bg: CGImage,
+         stageImages: [CGImage]? = nil, skipReveal: Bool = false, fromCache: Bool) {
         self.clientId = clientId
         self.pageId = pageId
         self.meta = meta
         self.fg = fg
         self.bg = bg
+        self.stageImages = stageImages
+        self.skipReveal = skipReveal
         self.fromCache = fromCache
     }
 
@@ -1025,8 +1039,39 @@ final class HAL9000View: ScreenSaverView {
                 guard let fgImg = fg else { completion(nil); return }
                 store.image(server: server, path: bgPath, key: "bg-" + palette + ".png") { bg, bgCached in
                     guard let bgImg = bg else { completion(nil); return }
-                    completion(LoadedPage(clientId: cid, pageId: pid, meta: meta, fg: fgImg, bg: bgImg,
-                                          fromCache: metaCached || fgCached || bgCached))
+                    let baseCached = metaCached || fgCached || bgCached
+                    guard let stages = meta.stages, stages.count >= 2 else {
+                        completion(LoadedPage(clientId: cid, pageId: pid, meta: meta, fg: fgImg, bg: bgImg,
+                                              stageImages: nil, fromCache: baseCached))
+                        return
+                    }
+                    let group = DispatchGroup()
+                    let lock = NSLock()
+                    var results = [CGImage?](repeating: nil, count: stages.count)
+                    var anyCached = baseCached
+                    for (idx, st) in stages.enumerated() {
+                        let stNum = st.stage ?? (idx + 1)
+                        if stNum == 4 {
+                            results[idx] = fgImg
+                            continue
+                        }
+                        guard let stPath = st.url, !stPath.isEmpty else { continue }
+                        group.enter()
+                        store.image(server: server, path: stPath,
+                                    key: "fg-" + cid + "-" + pid + "-" + hash + "-s" + String(stNum) + ".png") { img, sc in
+                            lock.lock()
+                            results[idx] = img
+                            if sc { anyCached = true }
+                            lock.unlock()
+                            group.leave()
+                        }
+                    }
+                    group.notify(queue: .main) {
+                        let full = results.compactMap { $0 }
+                        let okStages = full.count == stages.count ? full : nil
+                        completion(LoadedPage(clientId: cid, pageId: pid, meta: meta, fg: fgImg, bg: bgImg,
+                                              stageImages: okStages, fromCache: anyCached))
+                    }
                 }
             }
         }
@@ -1154,7 +1199,11 @@ final class HAL9000View: ScreenSaverView {
         loadPage(cur.clientId, cur.pageId, fresh: true) { [weak self] p in
             guard let self = self, gen == self.generation, let np = p, b.page === cur else { return }
             if np.fromCache { self.usedCache = true } else { self.usedCache = false }
-            if np.hash != cur.hash { b.page = np }
+            if np.hash != cur.hash {
+                // In-place live data update on the same page: skip stage replay so it never flickers.
+                b.page = LoadedPage(clientId: np.clientId, pageId: np.pageId, meta: np.meta,
+                                    fg: np.fg, bg: np.bg, stageImages: nil, skipReveal: true, fromCache: np.fromCache)
+            }
         }
     }
 
@@ -1274,6 +1323,36 @@ final class HAL9000View: ScreenSaverView {
             return true
         }
         let el = (now - b.pageStart) * 1000.0   // milliseconds since the page started printing
+
+        if page.skipReveal {
+            ctx.draw(page.fg, in: fit)
+            ctx.restoreGState()
+            return true
+        }
+
+        if let stageImgs = page.stageImages, let stages = page.meta.stages,
+           stageImgs.count == stages.count, !stages.isEmpty {
+            var idx = 0
+            for (i, st) in stages.enumerated() {
+                if el >= (st.t0 ?? 0) { idx = i }
+            }
+            let cur = stages[idx]
+            let fade = max(0, cur.fade ?? 0)
+            let dt = el - (cur.t0 ?? 0)
+            if idx > 0 && fade > 0 && dt < fade {
+                let p = max(0, min(1, dt / fade))
+                let ease = p * p * (3.0 - 2.0 * p)
+                ctx.draw(stageImgs[idx - 1], in: fit)
+                ctx.saveGState()
+                ctx.setAlpha(CGFloat(ease))
+                ctx.draw(stageImgs[idx], in: fit)
+                ctx.restoreGState()
+            } else {
+                ctx.draw(stageImgs[idx], in: fit)
+            }
+            ctx.restoreGState()
+            return true
+        }
 
         if let reveals = page.meta.reveals, !reveals.isEmpty {
             for r in reveals {

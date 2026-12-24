@@ -560,7 +560,7 @@ def pill(x, y, w, h, s, bg, stroke, fg, size, family="Aldrich", ls="0.06"):
 # =========================================================================
 # Floor geometry builders (parameterized by mode: 'env' | 'pwr' and style: '767' | 'hal')
 # =========================================================================
-def build_main_floor(mode: str, style: str) -> str:
+def build_main_floor(mode: str, style: str, stage: int = 4) -> str:
     """CubiCasa Floor 2: x in [-2.5..38], y in [0..51.5] (feet)."""
     if style == "767":
         wall = "#00d8f0"
@@ -616,17 +616,18 @@ def build_main_floor(mode: str, style: str) -> str:
         }
 
     p = []
-    # Room fills (faithful CubiCasa polygons)
-    p.append(rect(0, 4.1, 7.8, 19.9, fills["office"]))            # Office NW
-    p.append(rect(7.8, 2.0, 5.7, 10.0, fills["entry"]))            # Entry stairs
-    p.append(rect(13.5, 0.0, 16.5, 12.0, fills["sunroom"]))        # Sunroom
-    p.append(rect(7.8, 12.0, 25.6, 12.0, fills["kitchen"]))        # Kitchen
-    p.append(rect(0, 24.0, 14.5, 27.5, fills["living"]))           # Living Room (combined)
-    p.append(rect(-2.3, 42.0, 2.3, 5.8, fills["living"]))          # Fireplace bump-out
-    p.append(rect(22.2, 24.0, 15.8, 27.5, fills["dining"]))        # Dining Room (ex-Billiard)
-    p.append(rect(14.5, 24.0, 7.7, 9.6, fills["bath"]))            # Bath
-    p.append(rect(19.2, 30.2, 5.2, 7.6, fills["laundry"]))         # Laundry
-    p.append(rect(14.5, 33.6, 7.7, 17.9, fills["foyer"]))          # Foyer + stairs
+    # Room fills (stage 4: thermal / electrical load coloring)
+    if stage >= 4:
+        p.append(rect(0, 4.1, 7.8, 19.9, fills["office"]))            # Office NW
+        p.append(rect(7.8, 2.0, 5.7, 10.0, fills["entry"]))            # Entry stairs
+        p.append(rect(13.5, 0.0, 16.5, 12.0, fills["sunroom"]))        # Sunroom
+        p.append(rect(7.8, 12.0, 25.6, 12.0, fills["kitchen"]))        # Kitchen
+        p.append(rect(0, 24.0, 14.5, 27.5, fills["living"]))           # Living Room (combined)
+        p.append(rect(-2.3, 42.0, 2.3, 5.8, fills["living"]))          # Fireplace bump-out
+        p.append(rect(22.2, 24.0, 15.8, 27.5, fills["dining"]))        # Dining Room (ex-Billiard)
+        p.append(rect(14.5, 24.0, 7.7, 9.6, fills["bath"]))            # Bath
+        p.append(rect(19.2, 30.2, 5.2, 7.6, fills["laundry"]))         # Laundry
+        p.append(rect(14.5, 33.6, 7.7, 17.9, fills["foyer"]))          # Foyer + stairs
 
     # Architectural fixtures (subtle, authentic)
     # Fireplace + hearth on west Living Room wall
@@ -676,7 +677,7 @@ def build_main_floor(mode: str, style: str) -> str:
 
     # Windows (color reflects contact sensor in PWR mode!)
     def wcol(is_open: bool, instrumented: bool = True):
-        if mode == "pwr" and instrumented:
+        if stage >= 3 and mode == "pwr" and instrumented:
             return accent_r if is_open else accent_g
         return wall
 
@@ -701,8 +702,10 @@ def build_main_floor(mode: str, style: str) -> str:
     p.append(door_arc(33.4, 14.0, 35.9, 14.0, 33.4, 16.5, wcol(D["door_kit_open"]), bg))    # Kitchen E door
     p.append(door_arc(18.0, 51.5, 18.0, 48.6, 20.9, 51.5, wcol(D["door_front_open"]), bg))  # Front door
 
-    # ---------- ROOM DATA OVERLAYS ----------
-    if mode == "env":
+    # ---------- ROOM DATA OVERLAYS (stage 3: telemetry) ----------
+    if stage < 3:
+        pass
+    elif mode == "env":
         tc = temp_color_767 if style == "767" else (lambda t: fg)
         # Office (vertical narrow room NW)
         p.append(txt(3.9, 8.2, "OFFICE", 1.15, wall, "400", "middle", "Aldrich", "0.08"))
@@ -839,7 +842,7 @@ def build_main_floor(mode: str, style: str) -> str:
     return "".join(p)
 
 
-def build_upstairs_floor(mode: str, style: str) -> str:
+def build_upstairs_floor(mode: str, style: str, stage: int = 4) -> str:
     """CubiCasa Floor 3: x in [-2.3..38], y in [0..27.5] (feet)."""
     if style == "767":
         wall, inwall, dim, fg, bg = "#00d8f0", "#3b8ea0", "#6c8d96", "#f0f7fa", "#000000"
@@ -867,15 +870,16 @@ def build_upstairs_floor(mode: str, style: str) -> str:
         f_se = fn(D["pwr_se"])
 
     p = []
-    # Room fills
-    p.append(rect(0, 0, 14.5, 12.2, f_mstr))                 # Master Bed NW
-    p.append(rect(14.5, 0, 12.0, 5.2, f_bath))               # Up Bath
-    p.append(rect(26.5, 0, 11.5, 5.2, f_ne))                 # NE Bed wrap around bath
-    p.append(rect(23.2, 5.2, 14.8, 7.2, f_ne))               # NE Bed main
-    p.append(rect(14.5, 5.2, 8.7, 22.3, f_hall))             # Hall
-    p.append(rect(0, 15.4, 14.5, 12.1, f_sw))                # SW Guest
-    p.append(rect(-2.3, 18.2, 2.3, 5.4, f_sw))               # Chimney bump
-    p.append(rect(23.2, 15.5, 14.8, 12.0, f_se))             # SE Guest
+    # Room fills (stage 4: thermal / electrical load coloring)
+    if stage >= 4:
+        p.append(rect(0, 0, 14.5, 12.2, f_mstr))                 # Master Bed NW
+        p.append(rect(14.5, 0, 12.0, 5.2, f_bath))               # Up Bath
+        p.append(rect(26.5, 0, 11.5, 5.2, f_ne))                 # NE Bed wrap around bath
+        p.append(rect(23.2, 5.2, 14.8, 7.2, f_ne))               # NE Bed main
+        p.append(rect(14.5, 5.2, 8.7, 22.3, f_hall))             # Hall
+        p.append(rect(0, 15.4, 14.5, 12.1, f_sw))                # SW Guest
+        p.append(rect(-2.3, 18.2, 2.3, 5.4, f_sw))               # Chimney bump
+        p.append(rect(23.2, 15.5, 14.8, 12.0, f_se))             # SE Guest
     # Closets subtle hatch
     p.append(rect(0, 12.2, 14.5, 3.2, "none", inwall, 0.14, dash="0.35 0.25"))
     p.append(line(7.25, 12.2, 7.25, 15.4, inwall, 0.14))
@@ -916,7 +920,9 @@ def build_upstairs_floor(mode: str, style: str) -> str:
     p.append(win_h(26.0, 27.5, 2.6, wall, bg))
     p.append(win_h(32.2, 27.5, 2.6, wall, bg))
 
-    if mode == "env":
+    if stage < 3:
+        pass
+    elif mode == "env":
         tc = temp_color_767 if style == "767" else (lambda t: fg)
         # Master Bed NW (last good temp + AQM offline warning!)
         m_online = D["mstr_t_live"] is not None
@@ -990,7 +996,7 @@ def build_upstairs_floor(mode: str, style: str) -> str:
     return "".join(p)
 
 
-def build_basement_floor(mode: str, style: str) -> str:
+def build_basement_floor(mode: str, style: str, stage: int = 4) -> str:
     """CubiCasa Floor 1: x in [0..37.1], y in [-4.5..24.8] (feet)."""
     if style == "767":
         wall, inwall, dim, fg, bg = "#00d8f0", "#3b8ea0", "#6c8d96", "#f0f7fa", "#000000"
@@ -1016,10 +1022,11 @@ def build_basement_floor(mode: str, style: str) -> str:
         f_furn = fn(D["pwr_hvac"])
 
     p = []
-    # Fills
-    p.append(rect(8.0, 0.0, 23.8, 12.0, f_stor))       # Storage (N)
-    p.append(rect(0.0, 12.0, 18.3, 12.8, f_lab))       # Electronics Lab (SW)
-    p.append(rect(18.3, 12.0, 18.8, 12.8, f_furn))     # Furnace (SE)
+    # Fills (stage 4: thermal / electrical load coloring)
+    if stage >= 4:
+        p.append(rect(8.0, 0.0, 23.8, 12.0, f_stor))       # Storage (N)
+        p.append(rect(0.0, 12.0, 18.3, 12.8, f_lab))       # Electronics Lab (SW)
+        p.append(rect(18.3, 12.0, 18.8, 12.8, f_furn))     # Furnace (SE)
     # Stairs NW
     p.append(stairs_v(8.0, -4.4, 3.6, 4.4, 6, inwall, dir_up=True))
     # Interior wall & furnace icon
@@ -1027,7 +1034,8 @@ def build_basement_floor(mode: str, style: str) -> str:
     p.append(line(18.3, 12.0, 18.3, 24.8, inwall, 0.26))
     p.append(door_arc(11.4, 12.0, 11.4, 14.4, 13.8, 12.0, inwall, bg))
     p.append(rect(20.2, 17.5, 3.2, 3.4, "none", inwall, 0.16))  # furnace unit symbol
-    p.append(txt(21.8, 19.2, "AHU", 0.72, dim, "700"))
+    if stage >= 3:
+        p.append(txt(21.8, 19.2, "AHU", 0.72, dim, "700"))
 
     # Exterior hull
     hull = "M 8.0,0.0 L 31.8,0.0 L 31.8,12.0 L 37.1,12.0 L 37.1,24.8 L 0.0,24.8 L 0.0,12.0 L 8.0,12.0 Z"
@@ -1037,7 +1045,9 @@ def build_basement_floor(mode: str, style: str) -> str:
     p.append(win_v(37.1, 15.2, 2.4, wall, bg))
     p.append(win_v(37.1, 19.6, 2.4, wall, bg))
 
-    if mode == "env":
+    if stage < 3:
+        pass
+    elif mode == "env":
         tc = temp_color_767 if style == "767" else (lambda t: fg)
         # Storage N
         p.append(txt(21.2, 3.2, "STORAGE", 1.20, dim, "400", "middle", "Aldrich", "0.10"))
@@ -1083,7 +1093,7 @@ def build_basement_floor(mode: str, style: str) -> str:
     return "".join(p)
 
 
-def build_attic_floor(mode: str, style: str) -> str:
+def build_attic_floor(mode: str, style: str, stage: int = 4) -> str:
     """CubiCasa Floor 4: x in [0..26.3], y in [-2.0..20.4] (feet)."""
     if style == "767":
         wall, inwall, dim, fg, bg = "#00d8f0", "#3b8ea0", "#6c8d96", "#f0f7fa", "#000000"
@@ -1099,13 +1109,15 @@ def build_attic_floor(mode: str, style: str) -> str:
 
     fill = (temp_tint_767(D["attic_t"]) if style=="767" else temp_tint_hal(D["attic_t"])) if mode=="env" else (pwr_tint_767(D["pwr_attic"]) if style=="767" else pwr_tint_hal(D["pwr_attic"]))
     p = []
-    p.append(rect(0, 0, 26.3, 20.4, fill))
-    p.append(rect(8.5, -2.0, 9.3, 2.0, fill))
+    if stage >= 4:
+        p.append(rect(0, 0, 26.3, 20.4, fill))
+        p.append(rect(8.5, -2.0, 9.3, 2.0, fill))
     p.append(stairs_v(8.2, 6.2, 3.8, 9.2, 9, inwall, dir_up=False))
     p.append(rect(16.2, 10.6, 2.1, 2.1, "rgba(0,0,0,0.22)", inwall, 0.14))
     p.append(line(16.2, 10.6, 18.3, 12.7, inwall, 0.08, opacity=0.65))
     p.append(line(18.3, 10.6, 16.2, 12.7, inwall, 0.08, opacity=0.65))
-    p.append(txt(17.25, 13.7, "CHIM", 0.62, dim, "400", "middle", "Space Mono", "0", 0.65))
+    if stage >= 3:
+        p.append(txt(17.25, 13.7, "CHIM", 0.62, dim, "400", "middle", "Space Mono", "0", 0.65))
 
     hull = "M 0,0 L 8.5,0 L 8.5,-2.0 L 17.8,-2.0 L 17.8,0 L 26.3,0 L 26.3,20.4 L 0,20.4 Z"
     p.append(f'<path d="{hull}" fill="none" stroke="{wall}" stroke-width="0.46"/>')
@@ -1116,7 +1128,9 @@ def build_attic_floor(mode: str, style: str) -> str:
     p.append(win_v(26.3, 10.6, 2.8, wall, bg))
     p.append(win_h(11.6, 20.4, 3.2, wall, bg))
 
-    if mode == "env":
+    if stage < 3:
+        pass
+    elif mode == "env":
         tc = temp_color_767 if style == "767" else (lambda t: fg)
         p.append(txt(13.15, 2.0, "ALE'S OFFICE", 1.15, wall, "400", "middle", "Aldrich", "0.08"))
         p.append(txt(19.6, 5.4, f"{F(D['attic_t'], '.1f')}°", 2.15, tc(D["attic_t"]), "700"))
@@ -1437,12 +1451,13 @@ def _theme(mode: str, style: str) -> dict:
                 div="rgba(197,203,238,0.38)", wall="#e2e6f6")
 
 
-def _panel(x, y, w, h, th, title, right="", right_col=None, dash=""):
+def _panel(x, y, w, h, th, title, right="", right_col=None, dash="", stage: int = 4):
     out = [R(x, y, w, h, th["box"], th["border"], 1.5, th["rad"], dash)]
-    if title:
-        out.append(T(x + 16, y + 24, title, 16, th["title"], "Aldrich", ls=2))
-    if right:
-        out.append(T(x + w - 16, y + 24, right, 13, right_col or th["dim"], weight="700", anchor="end"))
+    if stage >= 3:
+        if title:
+            out.append(T(x + 16, y + 24, title, 16, th["title"], "Aldrich", ls=2))
+        if right:
+            out.append(T(x + w - 16, y + 24, right, 13, right_col or th["dim"], weight="700", anchor="end"))
     return "".join(out)
 
 
@@ -1455,11 +1470,17 @@ def _hb() -> tuple[bool, int]:
     return bool(D["trelay_hb_ok"]), int(D["trelay_hb_min"])
 
 
-def garage_svg(x, y, w, h, mode, style, th) -> str:
+def garage_svg(x, y, w, h, mode, style, th, stage: int = 4) -> str:
     """Detached garage card. In perimeter mode it carries the BD and DW cameras."""
     out = [R(x, y, w, h, th["box"], th["border"], 1.5, th["rad"], "7 5")]
     cx = x + w / 2
     out.append(T(cx if mode == "env" else x + 14, y + 24, "DETACHED GARAGE", 14, th["c"], "Aldrich", anchor="middle" if mode == "env" else "start", ls=2))
+    if stage < 3:
+        if mode == "pwr":
+            gw_, gh_ = 84, 58
+            gx, gy = x + w - gw_ - 22, y + 46
+            out.append(R(gx, gy, gw_, gh_, "rgba(255,255,255,0.02)", th["wall"], 2))
+        return "".join(out)
     if mode == "env":
         out.append(T(cx, y + 78, f"{F(D['gar_t'], '.1f')}°", 38, "#48b8ff" if style == "767" else th["ink"], weight="700", anchor="middle"))
         out.append(T(cx, y + 116, f"{F(D['gar_rh'], '.0f')}% RH · CH 4", 14, th["dim"], anchor="middle"))
@@ -1507,13 +1528,19 @@ def garage_svg(x, y, w, h, mode, style, th) -> str:
     return "".join(out)
 
 
-def rail_env(x, y, w, style, th) -> str:
+def rail_env(x, y, w, style, th, stage: int = 4) -> str:
     out = []
     hb_ok, hb_min = _hb()
+    if stage < 3:
+        # Stage 2: empty schematic side-panel frames
+        for ph in (176, 160, 150):
+            out.append(_panel(x, y, w, ph, th, "", stage=stage))
+            y += ph + 12
+        return "".join(out)
     # T-relay probes
     ph = 176
     out.append(_panel(x, y, w, ph, th, "HVAC · T-RELAY PROBES", "HB OK" if hb_ok else f"HB STALE {hb_min}m",
-                      th["g"] if hb_ok else th["a"]))
+                      th["g"] if hb_ok else th["a"], stage=stage))
     bw = (w - 32 - 2 * 30) / 3
     by = y + 44
     bh = 78
@@ -1596,7 +1623,7 @@ def rail_env(x, y, w, style, th) -> str:
     return "".join(out)
 
 
-def rail_pwr(x, y, w, style, th) -> str:
+def rail_pwr(x, y, w, style, th, stage: int = 4) -> str:
     out = []
     loads = [
         ("HVAC (A5)", D["pwr_hvac"], th["r"]),
@@ -1609,7 +1636,17 @@ def rail_pwr(x, y, w, style, th) -> str:
         ("LAUNDRY (C5)", D["pwr_laundry"], th["c"]),
     ]
     ph = 64 + 24 * len(loads)
-    out.append(_panel(x, y, w, ph, th, "ELECTRICAL LOAD", f"{F(D['pwr_total'], ',.0f')} W", th["a"]))
+    if stage < 3:
+        # Stage 2: empty schematic side-panel frames
+        out.append(_panel(x, y, w, ph, th, "", stage=stage))
+        y += ph + 12
+        out.append(_panel(x, y, w, 128, th, "", stage=stage))
+        y += 128 + 12
+        cams = D["cams"]
+        nrow = (len(cams) + 2) // 3
+        out.append(_panel(x, y, w, 50 + 30 * nrow, th, "", stage=stage))
+        return "".join(out)
+    out.append(_panel(x, y, w, ph, th, "ELECTRICAL LOAD", f"{F(D['pwr_total'], ',.0f')} W", th["a"], stage=stage))
     out.append(T(x + 16, y + 48, f"A1: {F(D['pwr_a1'], ',.0f')}W", 12, th["dim"]))
     out.append(T(x + w / 2, y + 48, f"B1: {F(D['pwr_b1'], ',.0f')}W", 12, th["dim"], anchor="middle"))
     out.append(T(x + w - 16, y + 48, f"BSMT SUB: {F(D['pwr_bsmt_sub'], ',.0f')}W", 12, th["dim"], anchor="end"))
@@ -1669,7 +1706,7 @@ def rail_pwr(x, y, w, style, th) -> str:
     return "".join(out)
 
 
-def build_svg(mode: str, style: str) -> str:
+def build_svg(mode: str, style: str, stage: int = 4) -> str:
     th = _theme(mode, style)
     p: list[str] = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}">']
     if style == "767":
@@ -1731,51 +1768,53 @@ def build_svg(mode: str, style: str) -> str:
         p.append(T(42, fy, f"HA OK   ·   T-RELAY {'OK' if hb_ok else f'STALE {hb_min}M'}   ·   {mtxt}", 13, dim, ls=2))
         p.append(T(W - 42, fy, "USS DISCOVERY THEME · CUBICASA DECK PLAN · LIVE", 13, dim, anchor="end", ls=2))
 
-    main_h = H - top - bot
-    # column geometry (matches concept grid: 28px side padding, 585 / 605 / rest, 20px gaps)
-    c1x, c1w = 28, 585
-    c2x, c2w = c1x + c1w + 20, 605
-    c3x = c2x + c2w + 20
-    c3w = W - 28 - c3x
-    my0 = top + 18
-    mh = main_h - 32
+    if stage >= 2:
+        main_h = H - top - bot
+            # column geometry (matches concept grid: 28px side padding, 585 / 605 / rest, 20px gaps)
+        c1x, c1w = 28, 585
+        c2x, c2w = c1x + c1w + 20, 605
+        c3x = c2x + c2w + 20
+        c3w = W - 28 - c3x
+        my0 = top + 18
+        mh = main_h - 32
 
-    # COL 1: main floor
-    p.append(nested(c1x, my0, c1w - 14, mh, "-6.5 -10.0 50.0 67.5", build_main_floor(mode, style)))
-    comp_col = "#00d8f0" if style == "767" else th["ink"]
-    comp_dim = "#6c8d96" if style == "767" else th["dim"]
-    p.append(f'<g transform="translate({c1x + 46},{top + main_h - 60})">{compass_svg(0, 4, comp_col, comp_dim)}</g>')
-    p.append(L(c1x + c1w, top + 18, c1x + c1w, top + main_h - 14, th["div"], 1))
+        # COL 1: main floor
+        p.append(nested(c1x, my0, c1w - 14, mh, "-6.5 -10.0 50.0 67.5", build_main_floor(mode, style, stage=stage)))
+        comp_col = "#00d8f0" if style == "767" else th["ink"]
+        comp_dim = "#6c8d96" if style == "767" else th["dim"]
+        p.append(f'<g transform="translate({c1x + 46},{top + main_h - 60})">{compass_svg(0, 4, comp_col, comp_dim)}</g>')
+        p.append(L(c1x + c1w, top + 18, c1x + c1w, top + main_h - 14, th["div"], 1))
 
-    # COL 2: upstairs + basement
-    gap = 10
-    inner_h = mh - gap - 1
-    up_h = inner_h * 0.51
-    bs_h = inner_h * 0.48
-    p.append(nested(c2x, my0, c2w - 16, up_h, "-4.2 -4.8 44.5 34.5", build_upstairs_floor(mode, style)))
-    div_y = my0 + up_h + gap / 2
-    p.append(L(c2x, div_y, c2x + c2w - 16, div_y, th["div"], 1, 0.7))
-    p.append(nested(c2x, my0 + up_h + gap, c2w - 16, bs_h + inner_h * 0.01, "-2.0 -6.4 41.2 33.4", build_basement_floor(mode, style)))
-    p.append(L(c2x + c2w, top + 18, c2x + c2w, top + main_h - 14, th["div"], 1))
+        # COL 2: upstairs + basement
+        gap = 10
+        inner_h = mh - gap - 1
+        up_h = inner_h * 0.51
+        bs_h = inner_h * 0.48
+        p.append(nested(c2x, my0, c2w - 16, up_h, "-4.2 -4.8 44.5 34.5", build_upstairs_floor(mode, style, stage=stage)))
+        div_y = my0 + up_h + gap / 2
+        p.append(L(c2x, div_y, c2x + c2w - 16, div_y, th["div"], 1, 0.7))
+        p.append(nested(c2x, my0 + up_h + gap, c2w - 16, bs_h + inner_h * 0.01, "-2.0 -6.4 41.2 33.4", build_basement_floor(mode, style, stage=stage)))
+        p.append(L(c2x + c2w, top + 18, c2x + c2w, top + main_h - 14, th["div"], 1))
 
-    # COL 3: attic + garage + rail
-    att_w, att_h = 390, 310
-    p.append(nested(c3x, my0 - 6, att_w, att_h, "-2.2 -6.5 30.8 29.0", build_attic_floor(mode, style)))
-    gw = c3w - att_w - 14
-    gh = 250 if mode == "pwr" else 185
-    garage_x = c3x + att_w + 14
-    garage_y = my0 + (att_h - gh) / 2 - 6
-    if mode == "pwr":
-        # leave room to the right/below the garage outline for the camera cones
-        p.append(garage_svg(garage_x, garage_y, gw, gh, mode, style, th))
-    else:
-        gw2 = min(gw, 230)
-        p.append(garage_svg(garage_x + (gw - gw2) / 2, garage_y, gw2, gh, mode, style, th))
-    rail_y = my0 + att_h + 8
-    if mode == "env":
-        p.append(rail_env(c3x, rail_y, c3w, style, th))
-    else:
-        p.append(rail_pwr(c3x, rail_y, c3w, style, th))
+        # COL 3: attic + garage + rail
+        att_w, att_h = 390, 310
+        p.append(nested(c3x, my0 - 6, att_w, att_h, "-2.2 -6.5 30.8 29.0", build_attic_floor(mode, style, stage=stage)))
+        gw = c3w - att_w - 14
+        gh = 250 if mode == "pwr" else 185
+        garage_x = c3x + att_w + 14
+        garage_y = my0 + (att_h - gh) / 2 - 6
+        if mode == "pwr":
+            # leave room to the right/below the garage outline for the camera cones
+            p.append(garage_svg(garage_x, garage_y, gw, gh, mode, style, th, stage=stage))
+        else:
+            gw2 = min(gw, 230)
+            p.append(garage_svg(garage_x + (gw - gw2) / 2, garage_y, gw2, gh, mode, style, th, stage=stage))
+        rail_y = my0 + att_h + 8
+        if mode == "env":
+            p.append(rail_env(c3x, rail_y, c3w, style, th, stage=stage))
+        else:
+            p.append(rail_pwr(c3x, rail_y, c3w, style, th, stage=stage))
+
 
     if style == "hal":
         p.append('<g opacity="0.05">' + "".join(
@@ -1791,6 +1830,7 @@ _LOCK = threading.Lock()
 _IMG_CACHE: dict[tuple[str, str], tuple[str, Any, float]] = {}
 _Z_CACHE: dict[tuple[str, str], tuple[str, bytes]] = {}
 _PNG_CACHE: dict[tuple[str, str], tuple[str, bytes]] = {}
+_STAGE_PNG_CACHE: dict[tuple[str, str, int], tuple[str, bytes]] = {}
 MIN_RENDER_INTERVAL_S = 4.0
 
 
@@ -1856,6 +1896,51 @@ def render_png(page_id: str, store: Any, party: bool, tz_name: str = "America/Ch
     return buf.getvalue(), sig[:10]
 
 
+HAL_STAGE_TIMINGS = (
+    (1, 0, 220, "HEADERS"),
+    (2, 450, 340, "FRAMING"),
+    (3, 1350, 340, "TELEMETRY"),
+    (4, 2250, 520, "COLORING"),
+)
+
+
+def hal_stage_meta(page_id: str) -> list[dict]:
+    pid = canonical_floorplan_id(page_id)
+    last_label = "THERMAL" if pid == "h3" else "LOADS"
+    return [
+        {"stage": s, "t0": t0, "fade": fade, "label": (last_label if s == 4 else lbl)}
+        for s, t0, fade, lbl in HAL_STAGE_TIMINGS
+    ]
+
+
+def render_png_stage(page_id: str, store: Any, party: bool, stage: int = 4,
+                     tz_name: str = "America/Chicago") -> tuple[bytes, str]:
+    '''Render one stage (1=headers, 2=framing, 3=telemetry, 4=full colored) as compressed PNG bytes.
+
+    Only compressed PNG bytes are cached for stages 1-3 (~1.4 MB total max across h3/h4)
+    to keep RSS well under MemoryMax=512M. Stage 4 shares _PNG_CACHE with render_png.
+    '''
+    import cairosvg
+    st = max(1, min(4, int(stage)))
+    if st == 4:
+        return render_png(page_id, store, party, tz_name)
+    page_id = canonical_floorplan_id(page_id)
+    mode = FLOORPLAN_PAGES[page_id]
+    style = style_for(party)
+    # Ensure Stage 4 data snapshot + sig are fresh first so all 4 stages match exactly.
+    _, h = render_png(page_id, store, party, tz_name)
+    sig = _IMG_CACHE[(page_id, style)][0]
+    ckey = (page_id, style, st)
+    with _LOCK:
+        hit = _STAGE_PNG_CACHE.get(ckey)
+        if hit is not None and hit[0] == sig:
+            return hit[1], h
+        svg = build_svg(mode, style, stage=st)
+        png = cairosvg.svg2png(bytestring=svg.encode("utf-8"), output_width=W, output_height=H)
+        _STAGE_PNG_CACHE[ckey] = (sig, png)
+        return png, h
+
+
 def hal_reveals(style: str) -> list[dict]:
     """Reveal descriptors for the floorplan image pages.
 
@@ -1891,7 +1976,7 @@ def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name:
     _, h = render_zlib(page_id, store, party, tz_name)
     style = style_for(party)
     page_id = canonical_floorplan_id(page_id)
-    return {
+    w: dict = {
         "id": "hal",
         "type": "hal_page",
         "bg_url": "/hal/bg/black" if style == "767" else f"/hal/bg/{'teal' if page_id == 'h3' else 'royal'}",
@@ -1902,6 +1987,18 @@ def image_widget(page_id: str, client_id: str, store: Any, party: bool, tz_name:
         "style": style,
         "png_url": f"/viewer/floorplan/{page_id}.png?s={style}&h={h}",
     }
+    if style == "hal":
+        w["stages"] = [
+            {
+                "stage": s["stage"],
+                "t0": s["t0"],
+                "fade": s["fade"],
+                "label": s["label"],
+                "url": f"/viewer/floorplan/{page_id}.png?s=hal&stage={s['stage']}&h={h}",
+            }
+            for s in hal_stage_meta(page_id)
+        ]
+    return w
 
 
 def page_title(page_id: str, party: bool) -> str:

@@ -15,7 +15,7 @@ from .ha_client import HAStore
 from . import notifications as notif_mod
 from . import party_mode as party_mod
 from .pages import build_alerts, build_page, get_profile, render_page_ascii, rotation_page_ids
-from .rowing import ROW_PAGE_ID, rotation_pages_for
+from .rowing import ROW_CLIENTS, ROW_PAGE_ID, rotation_pages_for
 from . import detections as det_mod
 from .protocol import diff_widgets, msg_alerts, msg_config, msg_goto, msg_page, msg_patch, msg_ping, msg_time
 from .trello_client import TrelloStore
@@ -263,6 +263,41 @@ class MFDServer:
         await self.broadcast_updates()
         return [cid for cid, s in self.clients.items() if before.get(cid) != s.sent_rotation]
 
+    async def apply_workout_mode(self, active: bool) -> list[str]:
+        '''Immediately push updated rotation + show/leave row on Ale's office TV.'''
+        await self._sync_rotations()
+        pushed: list[str] = []
+        for cid in ROW_CLIENTS:
+            sess = self.clients.get(cid)
+            if not sess or sess.ws.closed:
+                continue
+            try:
+                if active:
+                    title, widgets = await self._build_page_for_client(ROW_PAGE_ID, cid)
+                    rev = sess.page_revs.get(ROW_PAGE_ID, 0) + 1
+                    sess.page_revs[ROW_PAGE_ID] = rev
+                    sess.page_cache[ROW_PAGE_ID] = widgets
+                    sess.current_page = ROW_PAGE_ID
+                    await sess.ws.send_json(msg_page(ROW_PAGE_ID, rev, title, widgets))
+                    await sess.ws.send_json(msg_goto(ROW_PAGE_ID, 0))
+                    pushed.append(cid)
+                else:
+                    still_in = any(pid == ROW_PAGE_ID for pid, _ in (sess.sent_rotation or ()))
+                    showing = (sess.last_status.get("page_id") or sess.current_page) == ROW_PAGE_ID
+                    if not still_in and showing and sess.sent_rotation:
+                        nxt = sess.sent_rotation[0][0]
+                        title, widgets = await self._build_page_for_client(nxt, cid)
+                        rev = sess.page_revs.get(nxt, 0) + 1
+                        sess.page_revs[nxt] = rev
+                        sess.page_cache[nxt] = widgets
+                        sess.current_page = nxt
+                        await sess.ws.send_json(msg_page(nxt, rev, title, widgets))
+                        await sess.ws.send_json(msg_goto(nxt, 0))
+                    pushed.append(cid)
+            except Exception as exc:
+                log.warning("apply_workout_mode %s failed: %s", cid, exc)
+        return pushed
+
     def _rotation_pages(self, client_id: str) -> list[dict]:
         """Profile pages, plus the rowing preview page while its window is open (attic only)."""
         return rotation_pages_for(client_id, get_profile(client_id).pages, self.cal, self.config.tz_name)
@@ -278,18 +313,15 @@ class MFDServer:
                 if sig == sess.sent_rotation:
                     continue
                 prof = get_profile(sess.client_id)
-                active = ROW_PAGE_ID in sig
+                active = any(pid == ROW_PAGE_ID for pid, _ in sig)
                 if active:
-                    # Make sure the client has the row page cached before it joins the rotation.
-                    title, widgets = build_page(
-                        ROW_PAGE_ID, self.store, sess.client_id, self.config.tz_name,
-                        self.config.cameras, self.cal, self.trello,
-                    )
+                    # Make sure the client has the row page cached (in current theme) before it joins the rotation.
+                    title, widgets = await self._build_page_for_client(ROW_PAGE_ID, sess.client_id)
                     rev = sess.page_revs.get(ROW_PAGE_ID, 0) + 1
                     sess.page_revs[ROW_PAGE_ID] = rev
                     sess.page_cache[ROW_PAGE_ID] = widgets
                     await sess.ws.send_json(msg_page(ROW_PAGE_ID, rev, title, widgets, background=True))
-                home_page = sig[0] if sig else (self.config.default_page or prof.home_page)
+                home_page = sig[0][0] if sig else (self.config.default_page or prof.home_page)
                 await sess.ws.send_json(msg_config(
                     profile=prof.profile,
                     pages=pages,
@@ -576,6 +608,9 @@ class MFDServer:
         app.router.add_get("/ws", self.handle_ws)
         app.router.add_get("/hal/bg/{palette}", self.handle_hal_bg)
         app.router.add_get("/hal/fg/{client_id}/{page_id}", self.handle_hal_fg)
+        from .configurator import workout_get_handler, workout_post_handler
+        app.router.add_get("/api/ale-office/workout", workout_get_handler(self))
+        app.router.add_post("/api/ale-office/workout", workout_post_handler(self))
         from .configurator import setup_configurator
         setup_configurator(app, self)
         from .viewer import setup_viewer

@@ -224,6 +224,69 @@ def _notif_state(server) -> dict:
     }
 
 
+def _workout_state(server) -> dict:
+    from . import rowing
+    st = rowing.get_workout_state()
+    cid = rowing.ROW_CLIENTS[0]
+    pages = rot.current_pages(cid)
+    configured = any(
+        isinstance(p, dict) and p.get("id") == rowing.ROW_PAGE_ID
+        and p.get("enabled", True) and p.get("rotate", False)
+        for p in pages
+    )
+    auto_on = rowing.auto_preview_active(cid, server.cal, server.config.tz_name)
+    sess = server.clients.get(cid)
+    connected = bool(sess and not sess.ws.closed)
+    st.update({
+        "client_id": cid,
+        "row_in_rotation": bool(st["active"] or auto_on or configured),
+        "configured_in_rotation": configured,
+        "auto_preview_active": auto_on,
+        "connected": connected,
+        "started_text": _fmt_local(st["started_at"], server.config.tz_name),
+        "expires_text": _fmt_local(st["expires_at"], server.config.tz_name),
+    })
+    return st
+
+
+def workout_get_handler(server):
+    async def _get(request: web.Request) -> web.Response:
+        if not _ip_allowed(request) or not _host_allowed(request):
+            return web.json_response({"error": "forbidden"}, status=403)
+        return web.json_response(_workout_state(server))
+    return _get
+
+
+def workout_post_handler(server):
+    async def _post(request: web.Request) -> web.Response:
+        from . import rowing
+        if not _ip_allowed(request) or not _host_allowed(request) or not _origin_ok(request):
+            return web.json_response({"error": "forbidden"}, status=403)
+        if request.content_length and request.content_length > MAX_BODY:
+            return web.json_response({"error": "request too large"}, status=413)
+        try:
+            body = await request.json()
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return web.json_response({"error": "body must be JSON"}, status=400)
+        if not isinstance(body, dict) or not isinstance(body.get("active"), bool):
+            return web.json_response({"error": "body must include boolean active"}, status=400)
+        dur = body.get("duration_s", rowing.WORKOUT_DURATION_S)
+        try:
+            dur = int(dur)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "duration_s must be an integer"}, status=400)
+        try:
+            rowing.set_workout_active(body["active"], duration_s=dur)
+        except OSError as exc:
+            log.error("Saving workout mode failed: %s", exc)
+            return web.json_response({"error": "could not write workout mode file"}, status=500)
+        pushed = await server.apply_workout_mode(body["active"])
+        st = _workout_state(server)
+        st["applied_to"] = pushed
+        return web.json_response(st)
+    return _post
+
+
 def setup_configurator(app: web.Application, server) -> None:
     async def page(request: web.Request) -> web.Response:
         return web.Response(text=_HTML_PATH.read_text(encoding="utf-8"), content_type="text/html", charset="utf-8")
@@ -362,3 +425,5 @@ def setup_configurator(app: web.Application, server) -> None:
     app.router.add_post("/configurator/api/notifications", post_notifications)
     app.router.add_get("/configurator/api/party", get_party)
     app.router.add_post("/configurator/api/party", post_party)
+    app.router.add_get("/configurator/api/workout", workout_get_handler(server))
+    app.router.add_post("/configurator/api/workout", workout_post_handler(server))

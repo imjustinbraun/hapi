@@ -1862,6 +1862,7 @@ def render_png_page(page_id: str, widgets: list[dict], client_id: str, tz_name: 
         pal = "teal" if page_id == "h3" else "royal"
         meta = {"page_id": page_id, "palette": pal, "hash": h, "w": W, "h": H,
                      "reveals": _fp.hal_reveals("hal"),
+                     "stages": _fp.hal_stage_meta(page_id),
                      "blinks": [], "hal": True}
         key = (client_id, page_id)
         if len(_png_cache) >= PNG_CACHE_MAX and key not in _png_cache:

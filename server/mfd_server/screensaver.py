@@ -279,6 +279,12 @@ def setup_screensaver(app: web.Application, server) -> None:
         out["client_id"] = cid
         out["fg_url"] = f"/hal/screensaver/fg/{cid}/{pid}.png?h={meta['hash']}"
         out["bg_url"] = f"/hal/screensaver/bg/{meta['palette']}.png"
+        if isinstance(out.get("stages"), list):
+            out["stages"] = [
+                {**s, "url": f"/hal/screensaver/fg/{cid}/{pid}.png?h={meta['hash']}&stage={s['stage']}"}
+                for s in out["stages"]
+                if isinstance(s, dict) and s.get("stage") in (1, 2, 3, 4)
+            ]
         if "video" in out and out["video"].get("stream"):
             out["video"] = dict(out["video"])
             out["video"]["url"] = f"/hal/screensaver/cam/{pid}.mp4"
@@ -287,10 +293,24 @@ def setup_screensaver(app: web.Application, server) -> None:
         return _json(out)
 
     async def fg_png(request: web.Request) -> web.Response:
-        from . import hal_renderer
+        from . import hal_renderer, floorplan
         cid = request.match_info["client_id"]
         pid = request.match_info["page_id"]
         h = request.query.get("h")
+        stage_q = request.query.get("stage")
+        if stage_q is not None and floorplan.is_floorplan(pid):
+            try:
+                stage = max(1, min(4, int(stage_q)))
+            except ValueError:
+                stage = 4
+            if stage < 4:
+                try:
+                    data, _h = await asyncio.to_thread(
+                        floorplan.render_png_stage, pid, server.store, True, stage, server.config.tz_name)
+                except Exception as exc:
+                    log.warning("screensaver stage %s/%s failed: %s", pid, stage, exc)
+                    return web.Response(status=503, text="stage unavailable\n", headers=CORS)
+                return _etag_response(request, data, "image/png", "public, max-age=300")
         data = hal_renderer.get_cached_png(cid, pid, h)
         if data is None:
             meta = await ensure_page(cid, pid)

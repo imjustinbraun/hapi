@@ -14,6 +14,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -26,6 +28,10 @@ ROW_CLIENTS = ("ale-office",)
 ROW_LEAD_S = 45 * 60
 DATA_DIR = os.environ.get("MFD_ROWING_DIR", "/var/lib/mfd-server")
 WHOOP_STALE_S = 36 * 3600
+WORKOUT_PATH = (os.environ.get("MFD_WORKOUT_MODE_FILE", "").strip()
+                or os.path.join(DATA_DIR, "workout-mode.json"))
+WORKOUT_DURATION_S = 3 * 3600  # 3-hour safety auto-expiry
+_workout_lock = threading.Lock()
 
 
 def _is_row_title(summary: str) -> bool:
@@ -144,13 +150,105 @@ def active_preview(cal, tz_name: str, now: int | None = None) -> dict | None:
     return None
 
 
-def preview_active(client_id: str, cal, tz_name: str, now: int | None = None) -> bool:
+def _read_workout_locked() -> dict:
+    p = Path(WORKOUT_PATH)
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {
+                "active": bool(raw.get("active", False)),
+                "started_at": int(raw.get("started_at", 0) or 0),
+                "expires_at": int(raw.get("expires_at", 0) or 0),
+            }
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        log.warning("Could not read %s (%s); defaulting workout mode OFF", p, exc)
+    return {"active": False, "started_at": 0, "expires_at": 0}
+
+
+def _write_workout_locked(payload: dict) -> None:
+    p = Path(WORKOUT_PATH)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".workout-", suffix=".tmp", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, str(p))
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def get_workout_state(now: int | None = None) -> dict:
+    '''Return manual workout mode state, auto-expiring after expires_at.'''
+    ts = int(time.time()) if now is None else int(now)
+    with _workout_lock:
+        st = _read_workout_locked()
+        if st["active"] and st["expires_at"] > 0 and ts >= st["expires_at"]:
+            log.info("Manual workout mode auto-expired (started=%s, expires=%s)",
+                     st["started_at"], st["expires_at"])
+            st = {"active": False, "started_at": 0, "expires_at": 0}
+            try:
+                _write_workout_locked(st)
+            except OSError as exc:
+                log.warning("Could not persist expired workout mode: %s", exc)
+        active = bool(st["active"])
+        started_at = st["started_at"] if active else 0
+        expires_at = st["expires_at"] if active else 0
+        remaining_s = max(0, expires_at - ts) if active and expires_at > 0 else 0
+        elapsed_s = max(0, ts - started_at) if active and started_at > 0 else 0
+        return {
+            "active": active,
+            "started_at": started_at,
+            "expires_at": expires_at,
+            "remaining_s": remaining_s,
+            "elapsed_s": elapsed_s,
+            "duration_s": WORKOUT_DURATION_S,
+        }
+
+
+def set_workout_active(active: bool, now: int | None = None, duration_s: int = WORKOUT_DURATION_S) -> dict:
+    '''Persist manual workout mode ON (with safety auto-expiry) or OFF.'''
+    ts = int(time.time()) if now is None else int(now)
+    dur = max(300, min(6 * 3600, int(duration_s)))
+    val = bool(active)
+    payload = (
+        {"active": True, "started_at": ts, "expires_at": ts + dur}
+        if val else
+        {"active": False, "started_at": 0, "expires_at": 0}
+    )
+    with _workout_lock:
+        _write_workout_locked(payload)
+    log.info("Manual workout mode set to %s%s",
+             "ON" if val else "OFF",
+             f" (auto-ends in {dur}s)" if val else "")
+    return get_workout_state(now=ts)
+
+
+def workout_active(client_id: str, now: int | None = None) -> bool:
+    return client_id in ROW_CLIENTS and bool(get_workout_state(now=now)["active"])
+
+
+def auto_preview_active(client_id: str, cal, tz_name: str, now: int | None = None) -> bool:
     return client_id in ROW_CLIENTS and active_preview(cal, tz_name, now) is not None
+
+
+def preview_active(client_id: str, cal, tz_name: str, now: int | None = None) -> bool:
+    return auto_preview_active(client_id, cal, tz_name, now) or workout_active(client_id, now)
 
 
 def rotation_pages_for(client_id: str, base_pages, cal, tz_name: str) -> list[dict]:
     pages = [dict(p) for p in base_pages]
-    if preview_active(client_id, cal, tz_name):
+    manual = workout_active(client_id)
+    if manual or auto_preview_active(client_id, cal, tz_name):
         # Dec 23, 2026: "row" can be configured into the rotation; never add it twice.
         already = any(
             isinstance(p, dict) and p.get("id") == ROW_PAGE_ID
@@ -158,7 +256,11 @@ def rotation_pages_for(client_id: str, base_pages, cal, tz_name: str) -> list[di
             for p in pages
         )
         if not already:
-            pages.append({"id": ROW_PAGE_ID, "dwell_s": 25, "enabled": True, "rotate": True})
+            entry = {"id": ROW_PAGE_ID, "dwell_s": 25, "enabled": True, "rotate": True}
+            if manual:
+                pages.insert(0, entry)
+            else:
+                pages.append(entry)
     return pages
 
 
