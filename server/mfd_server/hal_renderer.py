@@ -565,7 +565,29 @@ def _render_g1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
         stext(d, (x0 + 260, yy), time_t, F(MONO, 22), "#ffe2a6" if time_t != "ALL DAY" else dim, 1, "lm")
         d.rounded_rectangle((x0 + 480, yy - 11, x0 + 492, yy + 11), 3, fill=cal_col)
         stext(d, (x0 + 505, yy), title_t, F(MONO, 22), ink, 1, "lm")
-        stext(d, (x1, yy), cal_t, F(ALDRICH, 19), cal_col, 3, "rm")
+        parts = cal_cell.get("parts")
+        if isinstance(parts, list) and len(parts) > 1:
+            # Shared item on several calendars: "ALE/JUSTIN", each name in its own
+            # calendar colour, "/" dim (same idea as the N1 FOR column).
+            fnt = F(ALDRICH, 19)
+            items = []
+            for pt in parts:
+                name = str(pt.get("t", "")).upper()
+                rgb = pt.get("rgb")
+                col = "#{:02x}{:02x}{:02x}".format(*(int(v) for v in rgb)) if isinstance(rgb, (list, tuple)) and len(rgb) == 3 else dim
+                if name:
+                    items.append((name, col))
+            sep_w = spaced_len(d, "/", fnt, 3)
+            total = sum(spaced_len(d, n, fnt, 3) for n, _ in items) + sep_w * max(0, len(items) - 1)
+            cx = x1 - total
+            for k, (name, col) in enumerate(items):
+                if k:
+                    stext(d, (cx, yy), "/", fnt, dim, 3, "lm")
+                    cx += sep_w
+                stext(d, (cx, yy), name, fnt, col, 3, "lm")
+                cx += spaced_len(d, name, fnt, 3)
+        else:
+            stext(d, (x1, yy), cal_t, F(ALDRICH, 19), cal_col, 3, "rm")
         reveals.append(_rev(x0 - 4, yy - 17, x1 - x0 + 10, 35, 650 + i * 160, 220, 1))
         yy += pitch
 
@@ -611,7 +633,22 @@ def _render_g2(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
     reveals.append(_rev(66, 244, 1200, 38, 320, 260, 1))
 
     # Left: Chronological log
-    evs = sorted(w.get("events") or [], key=lambda e: e.get("start_min", 0))
+    # The same item on more than one calendar (same title and time) is logged once,
+    # with a gray marker like the shared blocks on the Week view (Dec 24, 2026, Justin).
+    # The person lanes on the right keep drawing it in each owner's lane.
+    evs = []
+    _log_seen: dict[tuple, dict] = {}
+    for e in sorted(w.get("events") or [], key=lambda e: e.get("start_min", 0)):
+        key = (" ".join(str(e.get("title", "")).lower().replace("–", "-").split()),
+               e.get("start_min"), e.get("end_min"))
+        if key in _log_seen:
+            prev = _log_seen[key]
+            if prev.get("color") != e.get("color"):
+                prev["color"] = [200, 200, 200]
+            continue
+        e = dict(e)
+        _log_seen[key] = e
+        evs.append(e)
     x0 = 70
     y = 320
     stext(d, (x0, y), "CHRONOLOGICAL LOG", F(MONO, 22), dim, 3, "lm")

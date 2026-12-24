@@ -964,8 +964,11 @@ def build_page_g1(
         upcoming = [ev for ev in cal.events
                     if datetime.fromtimestamp(ev.end_ts - 1, tz=tz).date() >= today
                     and datetime.fromtimestamp(ev.start_ts, tz=tz).date() <= horizon]
+        # The same item on more than one calendar (same title, start and end) is listed
+        # once, with every owning calendar kept for the CAL column (Dec 24, 2026, Justin).
+        upcoming = _merge_shared_agenda_events(upcoming)
         max_rows = 18
-        for ev in upcoming[:max_rows]:
+        for ev, owners in upcoming[:max_rows]:
             dt = datetime.fromtimestamp(ev.start_ts, tz=tz)
             day_s = "TODAY" if dt.date() == today else dt.strftime("%a %m/%d").upper()
             if ev.all_day:
@@ -982,6 +985,17 @@ def build_page_g1(
                 # client >= 0.4.2 and the browser viewer draw; "c" is the nearest named
                 # colour for older clients.
                 cal_cell.update({"c": _nearest_named(cal_rgb), "chip": True, "rgb": list(cal_rgb)})
+            if len(owners) > 1:
+                # Shared item: "ALE/JUSTIN", each name in its own calendar colour via
+                # "parts" (browser viewer, HAL). Single-colour renderers (Pi client) draw
+                # the joined text in the shared gray used by the Week view.
+                parts = []
+                for lab in owners:
+                    name, col = _owner_tag(lab)
+                    parts.append({"t": name, "rgb": list(col)})
+                joined = "/".join(pt["t"] for pt in parts)
+                cal_cell = {"t": joined[:14], "c": "gray", "chip": True,
+                            "rgb": list(SHARED_COLOR), "parts": parts}
             rows.append({
                 "cells": {
                     "day": {"t": day_s, "c": "green" if dt.date() == today else "cyan"},
@@ -1686,6 +1700,39 @@ def _merge_shared_week_events(day_events: list[dict], di: int) -> list[dict]:
             e["color"] = list(SHARED_COLOR)
         items.append(e)
     return items
+
+
+def _merge_shared_agenda_events(events: list) -> list[tuple]:
+    """Group agenda events that are the same item on several calendars.
+
+    Same normalized title (case, spacing, dash style) and the same start, end and
+    all-day flag. Returns [(first_event, [calendar labels...]), ...] in the input
+    order; labels are de-duplicated and ordered ALE, JUSTIN, CHARTERCAPTAIN, RIPPLE.
+    A repeat of the same item on the same calendar collapses too.
+    """
+    groups: dict[tuple, list] = {}
+    order: list[tuple] = []
+    for ev in events:
+        key = (_norm_title(_ascii_display(ev.summary)), ev.start_ts, ev.end_ts, bool(ev.all_day))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(ev)
+    out: list[tuple] = []
+    for key in order:
+        evs = groups[key]
+        labels: list[str] = []
+        names: set[str] = set()
+        for e in evs:
+            lab = e.calendar or ""
+            name = _owner_tag(lab)[0] if lab else ""
+            if name in names:
+                continue
+            names.add(name)
+            labels.append(lab)
+        labels.sort(key=lambda l: OWNER_ORDER.index(_owner_tag(l)[0]) if _owner_tag(l)[0] in OWNER_ORDER else 9)
+        out.append((evs[0], labels))
+    return out
 
 
 def _cal_footer_right(cal: CalendarStore | None, now: int, tz_name: str) -> str:
