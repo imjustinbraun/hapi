@@ -314,13 +314,6 @@ class MFDServer:
                     continue
                 prof = get_profile(sess.client_id)
                 active = any(pid == ROW_PAGE_ID for pid, _ in sig)
-                if active:
-                    # Make sure the client has the row page cached (in current theme) before it joins the rotation.
-                    title, widgets = await self._build_page_for_client(ROW_PAGE_ID, sess.client_id)
-                    rev = sess.page_revs.get(ROW_PAGE_ID, 0) + 1
-                    sess.page_revs[ROW_PAGE_ID] = rev
-                    sess.page_cache[ROW_PAGE_ID] = widgets
-                    await sess.ws.send_json(msg_page(ROW_PAGE_ID, rev, title, widgets, background=True))
                 home_page = sig[0][0] if sig else (self.config.default_page or prof.home_page)
                 await sess.ws.send_json(msg_config(
                     profile=prof.profile,
@@ -332,6 +325,14 @@ class MFDServer:
                 ))
                 sess.sent_rotation = sig
                 sess.row_in_rotation = active
+                if active:
+                    # Send the row page after the config: the client applies the new page list
+                    # first (and frees cache slots of retired pages) before row arrives.
+                    title, widgets = await self._build_page_for_client(ROW_PAGE_ID, sess.client_id)
+                    rev = sess.page_revs.get(ROW_PAGE_ID, 0) + 1
+                    sess.page_revs[ROW_PAGE_ID] = rev
+                    sess.page_cache[ROW_PAGE_ID] = widgets
+                    await sess.ws.send_json(msg_page(ROW_PAGE_ID, rev, title, widgets, background=True))
                 log.info("Rotation updated for %s: rowing preview %s", sess.client_id, "on" if active else "off")
             except Exception as exc:
                 log.warning("Rotation sync for %s failed: %s", sess.client_id, exc)

@@ -51,7 +51,10 @@ static void apply_patch(mfd_json_val_t *page, const mfd_json_val_t *patch) {
 }
 
 
-#define MAX_PAGES 12
+/* Dec 24, 2026: was 12. Ale's office TV rotates 13 pages, plus "row" in workout mode (14).
+   With only 12 slots, and retired ids (d1, fp1) still cached after the H1-H4 rename, new
+   pages such as h2/h3/h4/row were silently dropped and skipped by the rotation. */
+#define MAX_PAGES 32
 #define MAX_ROT 16
 
 static char video_page_id[64] = "";
@@ -105,6 +108,33 @@ static int rotation_index(const rotation_t *rot, const char *id) {
         if (strcmp(rot->ids[i], id) == 0) return i;
     }
     return -1;
+}
+
+static void cache_drop(page_cache_t *e) {
+    mfd_json_free(e->msg);
+    e->msg = NULL;
+    e->rev = 0;
+    e->id[0] = '\0';
+}
+
+/* Free cache slots held by pages that are no longer in this client's configured page list
+   (e.g. legacy ids d1/fp1 after the rename to h2/h3), so newly added pages can be cached. */
+static void cache_evict_unlisted(page_cache_t *cache, const mfd_json_val_t *cfg) {
+    const mfd_json_val_t *pages = mfd_json_get(cfg, "pages");
+    if (!pages || pages->type != JSON_ARRAY || pages->u.arr.len == 0) return;
+    for (int i = 0; i < MAX_PAGES; i++) {
+        if (!cache[i].id[0]) continue;
+        bool listed = false;
+        for (size_t j = 0; j < pages->u.arr.len && !listed; j++) {
+            const mfd_json_val_t *p = pages->u.arr.items[j];
+            const char *id = (p && p->type == JSON_OBJECT) ? mfd_json_str(p, "id", "") : "";
+            if (id[0] && strcmp(id, cache[i].id) == 0) listed = true;
+        }
+        if (!listed) {
+            fprintf(stderr, "mfd-client: dropping cached page %s (no longer configured)\n", cache[i].id);
+            cache_drop(&cache[i]);
+        }
+    }
 }
 
 /* config.pages: [{id, dwell_s, enabled, rotate}]. Only entries with rotate=true join the rotation. */
@@ -208,7 +238,7 @@ int main(int argc, char **argv) {
             char hello[1024];
             snprintf(hello, sizeof(hello),
                      "{\"v\":1,\"t\":\"hello\",\"client_id\":\"%s\",\"token\":\"%s\",\"proto\":1,"
-                     "\"build\":\"mfd-client-c-0.4.2\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
+                     "\"build\":\"mfd-client-c-0.4.3\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
                      "\"caps\":{\"video\":[\"h264\"],\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
                      client_id, token, fb.width, fb.height);
             if (mfd_ws_send_text(&ws, hello, strlen(hello)) == 0) {
@@ -266,6 +296,7 @@ int main(int argc, char **argv) {
                                 if (ems > 0) ctx.time_offset_s = (int64_t)(ems / 1000.0) - (int64_t)time(NULL);
                                 ctx.utc_offset_s = (int)mfd_json_num(clk, "utc_offset_s", -21600);
                             }
+                            cache_evict_unlisted(&cache[0], m);
                             rotation_load_config(&rot, m);
                             rot.locked = false;
                             rot.held = false;
@@ -311,6 +342,7 @@ int main(int argc, char **argv) {
                                     mfd_video_sync(&video, &slot);
                                 }
                             } else {
+                                fprintf(stderr, "mfd-client: page cache full, dropped page %s\n", pid);
                                 mfd_json_free(m);
                             }
                         } else if (strcmp(t, "patch") == 0) {
