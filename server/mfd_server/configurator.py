@@ -211,7 +211,7 @@ def _notif_state(server) -> dict:
         "silenced": notif.CONTROL.silenced,
         "silenced_ts": notif.CONTROL.data.get("silenced_ts", 0),
         "silenced_by": notif.CONTROL.data.get("silenced_by", ""),
-        "chime_available": False,
+        "chime_available": True,
         "items": [row(it) for it in shown] + hidden_rows,
         "inactive_hidden": inactive,
         "silence_hours": notif.SILENCE_S // 3600,

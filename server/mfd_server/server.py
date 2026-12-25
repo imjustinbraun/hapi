@@ -17,7 +17,9 @@ from . import party_mode as party_mod
 from .pages import build_alerts, build_page, get_profile, render_page_ascii, rotation_page_ids
 from .rowing import ROW_CLIENTS, ROW_PAGE_ID, rotation_pages_for
 from . import detections as det_mod
-from .protocol import diff_widgets, msg_alerts, msg_config, msg_goto, msg_page, msg_patch, msg_ping, msg_time
+from .protocol import diff_widgets, msg_alerts, msg_config, msg_goto, msg_page, msg_patch, msg_ping, msg_sound, msg_time
+
+ECAM_SOUNDS = ("ecam_caution", "ecam_warning")
 from .trello_client import TrelloStore
 from . import rotations as rot
 
@@ -37,6 +39,7 @@ class ClientSession:
     sent_rotation: tuple[str, ...] = ()
     row_in_rotation: bool = False
     display: dict = field(default_factory=dict)
+    audio_caps: list[str] = field(default_factory=list)
     build: str = ""
 
 
@@ -210,8 +213,28 @@ class MFDServer:
             except Exception as exc:
                 log.warning("Detections paging broadcast failed: %s", exc)
 
-    async def jump_clients_to_n1(self, level: int, summary: str, hold_s: int = 60) -> list[str]:
-        """Immediately jump every connected carousel containing n1 to n1 on PM2.5 escalation."""
+    def is_warning_silenced(self) -> bool:
+        """Return True if master warning chime is silenced locally or in Home Assistant."""
+        if notif_mod.CONTROL.silenced:
+            return True
+        st = self.store.get(notif_mod.HA_SILENCE_ENTITY)
+        if st is not None and str(st.state).lower() == "on":
+            return True
+        return False
+
+    async def send_sound_to_client(self, sess: ClientSession, name: str) -> None:
+        """Send an allowlisted ECAM chime message to one connected display client."""
+        if name not in ECAM_SOUNDS:
+            raise ValueError(f"unknown sound: {name}")
+        await sess.ws.send_json(msg_sound(name, f"/sounds/{name}.wav"))
+
+    async def jump_clients_to_n1(
+        self, level: int, summary: str, hold_s: int = 60, play_sound: bool = True
+    ) -> list[str]:
+        """Immediately jump every connected carousel containing n1 to n1 on PM2.5 escalation,
+        and trigger the matching Airbus ECAM chime on display Pis with HDMI audio."""
+        sound_name = "ecam_warning" if level >= 3 else "ecam_caution"
+        silenced = self.is_warning_silenced()
         self._pm25_alert_seq += 1
         self._pm25_alert_info = {
             "seq": self._pm25_alert_seq,
@@ -220,9 +243,12 @@ class MFDServer:
             "page_id": notif_mod.PAGE_ID,
             "hold_s": hold_s,
             "summary": summary,
+            "sound": sound_name if (play_sound and not silenced) else "",
+            "silenced": silenced,
             "ts": int(time.time()),
         }
         jumped: list[str] = []
+        chimed: list[str] = []
         for cid, sess in list(self.clients.items()):
             if sess.ws.closed:
                 continue
@@ -244,14 +270,21 @@ class MFDServer:
                 await sess.ws.send_json(msg_page(notif_mod.PAGE_ID, rev, title, widgets))
                 await sess.ws.send_json(msg_goto(notif_mod.PAGE_ID, hold_s))
                 jumped.append(cid)
+                if play_sound and not silenced:
+                    await self.send_sound_to_client(sess, sound_name)
+                    if sound_name in sess.audio_caps:
+                        chimed.append(cid)
             except Exception as exc:
                 log.warning("jump_clients_to_n1 %s failed: %s", cid, exc)
         if jumped:
-            log.info("PM2.5 ECAM L%d jump -> n1 (hold=%ds) on %s: %s", level, hold_s, jumped, summary)
+            log.info(
+                "PM2.5 ECAM L%d jump -> n1 (hold=%ds, sound=%s, silenced=%s, audio_clients=%s) on %s: %s",
+                level, hold_s, sound_name if play_sound else "none", silenced, chimed, jumped, summary,
+            )
         return jumped
 
     async def handle_sound(self, request: web.Request) -> web.Response:
-        """Serve allowlisted ECAM chime WAVs to LAN/tailnet speakers (e.g. Google Cast)."""
+        """Serve allowlisted ECAM chime WAVs to LAN/tailnet display clients."""
         from pathlib import Path as _Path
         from .configurator import _ip_allowed, _host_allowed
         if not _ip_allowed(request) or not _host_allowed(request):
@@ -454,6 +487,7 @@ class MFDServer:
                 "current_page": s.current_page,
                 "build": s.build,
                 "display": s.display,
+                "audio": s.audio_caps,
                 "last_status": s.last_status,
             }
         return web.json_response(out)
@@ -478,7 +512,49 @@ class MFDServer:
         except ValueError:
             hold_s = 0
         await sess.ws.send_json(msg_goto(pid, hold_s))
-        return web.json_response({"ok": True, "client_id": cid, "page_id": pid, "rev": rev, "hold_s": hold_s})
+        sound_param = request.query.get("sound", "").strip()
+        if sound_param.endswith(".wav"):
+            sound_param = sound_param[:-4]
+        sound_result: dict | None = None
+        if sound_param:
+            if sound_param not in ECAM_SOUNDS:
+                return web.json_response({"error": "unknown sound"}, status=404)
+            force = request.query.get("force", "0") in ("1", "true", "yes")
+            if self.is_warning_silenced() and not force:
+                sound_result = {"name": sound_param, "skipped": "silenced"}
+            else:
+                await self.send_sound_to_client(sess, sound_param)
+                sound_result = {"name": sound_param, "sent": True, "client_audio": sound_param in sess.audio_caps}
+                log.info("Manual sound %s sent to %s (via page switch %s)", sound_param, cid, pid)
+        resp = {"ok": True, "client_id": cid, "page_id": pid, "rev": rev, "hold_s": hold_s}
+        if sound_result is not None:
+            resp["sound"] = sound_result
+        return web.json_response(resp)
+
+    async def handle_play_sound(self, request: web.Request) -> web.Response:
+        """Trigger an allowlisted ECAM chime directly on a connected display client."""
+        from .configurator import _ip_allowed
+        if not _ip_allowed(request):
+            return web.json_response({"error": "forbidden"}, status=403)
+        cid = request.match_info["client_id"]
+        name = request.match_info["name"].strip()
+        if name.endswith(".wav"):
+            name = name[:-4]
+        if name not in ECAM_SOUNDS:
+            return web.json_response({"error": "unknown sound"}, status=404)
+        sess = self.clients.get(cid)
+        if not sess or sess.ws.closed:
+            return web.json_response({"error": "client not connected"}, status=404)
+        force = request.query.get("force", "0") in ("1", "true", "yes")
+        if self.is_warning_silenced() and not force:
+            log.info("Sound %s skipped on %s (master warning silence is on)", name, cid)
+            return web.json_response({"ok": True, "client_id": cid, "sound": name, "sent": False, "skipped": "silenced"})
+        await self.send_sound_to_client(sess, name)
+        log.info("Manual sound %s sent to %s (audio_cap=%s)", name, cid, name in sess.audio_caps)
+        return web.json_response({
+            "ok": True, "client_id": cid, "sound": name, "sent": True,
+            "client_audio": name in sess.audio_caps,
+        })
 
     async def handle_page_json(self, request: web.Request) -> web.Response:
         cid = request.match_info["client_id"]
@@ -556,6 +632,7 @@ class MFDServer:
             connected_at=int(time.time()),
             current_page=home_page,
             display=hello.get("display") or {},
+            audio_caps=[str(x) for x in ((hello.get("caps") or {}).get("audio") or []) if isinstance(x, str)],
             build=str(hello.get("build", "")),
             sent_rotation=self._rotation_sig(cfg_pages),
             row_in_rotation=ROW_PAGE_ID in rot_ids,
@@ -687,6 +764,7 @@ class MFDServer:
         app.router.add_get("/state", self.handle_state)
         app.router.add_get("/clients", self.handle_clients)
         app.router.add_post("/clients/{client_id}/page/{page_id}", self.handle_switch_page)
+        app.router.add_post("/clients/{client_id}/sound/{name}", self.handle_play_sound)
         app.router.add_get("/pages/{client_id}/{page_id}", self.handle_page_json)
         app.router.add_get("/render/{page_id}.txt", self.handle_render_txt)
         app.router.add_get("/ws", self.handle_ws)

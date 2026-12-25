@@ -66,6 +66,13 @@ def msg_goto(page_id: str, hold_s: int = 0) -> dict:
     return {"v": PROTO_VERSION, "t": "goto", "page_id": page_id, "hold_s": hold_s}
 
 
+def msg_sound(name: str, url: str = "") -> dict:
+    msg = {"v": PROTO_VERSION, "t": "sound", "name": name}
+    if url:
+        msg["url"] = url
+    return msg
+
+
 def msg_patch(page_id: str, rev: int, ops: list[dict]) -> dict:
     return {
         "v": PROTO_VERSION,

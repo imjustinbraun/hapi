@@ -6,17 +6,203 @@
 #include "mfd_video.h"
 #include "mfd_ws.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <stdint.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
+
+/* ---- Optional non-blocking ALSA/HDMI chime playback (aplay) ---- */
+static pid_t g_sound_pid = -1;
+static char g_sound_name[64] = "";
+
+static bool sound_name_ok(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t n = 0;
+    for (; s[n]; n++) {
+        unsigned char c = (unsigned char)s[n];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+        if (n >= 47) return false;
+    }
+    return n > 0;
+}
+
+static bool sound_url_ok(const char *s) {
+    if (!s || strncmp(s, "/sounds/", 8) != 0) return false;
+    if (strstr(s, "..") != NULL) return false;
+    for (size_t i = 0; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!(isalnum(c) || c == '/' || c == '_' || c == '-' || c == '.')) return false;
+        if (i >= 127) return false;
+    }
+    return true;
+}
+
+static bool audio_available(const char *audio_dev) {
+    if (!audio_dev || !audio_dev[0] || strcmp(audio_dev, "none") == 0) return false;
+    if (access("/usr/bin/aplay", X_OK) != 0) return false;
+    const char *card_eq = strstr(audio_dev, "CARD=");
+    if (card_eq) {
+        char card_name[64];
+        size_t i = 0;
+        const char *p = card_eq + 5;
+        while (*p && *p != ',' && *p != ':' && i < sizeof(card_name) - 1) card_name[i++] = *p++;
+        card_name[i] = '\0';
+        if (card_name[0]) {
+            char proc_path[128];
+            snprintf(proc_path, sizeof(proc_path), "/proc/asound/%s", card_name);
+            if (access(proc_path, F_OK) != 0) return false;
+        }
+    }
+    return true;
+}
+
+static void sound_reap(bool stop_active) {
+    if (g_sound_pid <= 0) return;
+    int status = 0;
+    if (stop_active) {
+        kill(g_sound_pid, SIGTERM);
+        for (int i = 0; i < 15; i++) {
+            pid_t r = waitpid(g_sound_pid, &status, WNOHANG);
+            if (r == g_sound_pid || r < 0) {
+                if (r == g_sound_pid) {
+                    if (WIFEXITED(status))
+                        fprintf(stderr, "mfd-client: sound %s stopped pid=%d exit=%d\n", g_sound_name, (int)g_sound_pid, WEXITSTATUS(status));
+                    else if (WIFSIGNALED(status))
+                        fprintf(stderr, "mfd-client: sound %s stopped pid=%d sig=%d\n", g_sound_name, (int)g_sound_pid, WTERMSIG(status));
+                }
+                g_sound_pid = -1;
+                g_sound_name[0] = '\0';
+                return;
+            }
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 20000000L };
+            nanosleep(&ts, NULL);
+        }
+        kill(g_sound_pid, SIGKILL);
+        waitpid(g_sound_pid, &status, 0);
+        fprintf(stderr, "mfd-client: sound %s killed pid=%d\n", g_sound_name, (int)g_sound_pid);
+        g_sound_pid = -1;
+        g_sound_name[0] = '\0';
+        return;
+    }
+    pid_t r = waitpid(g_sound_pid, &status, WNOHANG);
+    if (r == g_sound_pid) {
+        if (WIFEXITED(status))
+            fprintf(stderr, "mfd-client: sound %s finished pid=%d exit=%d\n", g_sound_name, (int)g_sound_pid, WEXITSTATUS(status));
+        else if (WIFSIGNALED(status))
+            fprintf(stderr, "mfd-client: sound %s finished pid=%d sig=%d\n", g_sound_name, (int)g_sound_pid, WTERMSIG(status));
+        g_sound_pid = -1;
+        g_sound_name[0] = '\0';
+    } else if (r < 0 && errno == ECHILD) {
+        g_sound_pid = -1;
+        g_sound_name[0] = '\0';
+    }
+}
+
+static void parse_ws_origin(const char *ws_url, char *host, size_t hcap, int *port) {
+    *port = 8765;
+    host[0] = '\0';
+    const char *p = strstr(ws_url, "://");
+    p = p ? p + 3 : ws_url;
+    const char *slash = strchr(p, '/');
+    const char *end = slash ? slash : p + strlen(p);
+    const char *colon = memchr(p, ':', (size_t)(end - p));
+    size_t hl = colon ? (size_t)(colon - p) : (size_t)(end - p);
+    if (hl >= hcap) hl = hcap - 1;
+    memcpy(host, p, hl);
+    host[hl] = '\0';
+    if (colon) *port = atoi(colon + 1);
+}
+
+static void sound_play_async(const char *sound_dir, const char *audio_dev, const char *name,
+                             const char *ws_url, const char *url_path) {
+    if (!sound_name_ok(name)) {
+        fprintf(stderr, "mfd-client: ignored invalid sound name\n");
+        return;
+    }
+    if (!audio_available(audio_dev)) {
+        fprintf(stderr, "mfd-client: sound %s skipped (audio device %s unavailable)\n", name, audio_dev ? audio_dev : "none");
+        return;
+    }
+    sound_reap(false);
+    if (g_sound_pid > 0) {
+        /* Stop prior chime cleanly so ALSA pcm device is free before starting the new one. */
+        sound_reap(true);
+    }
+
+    char wav_path[512];
+    snprintf(wav_path, sizeof(wav_path), "%s/%s.wav", sound_dir, name);
+    char fetch_url[384] = "";
+    if (access(wav_path, R_OK) != 0 && sound_url_ok(url_path)) {
+        char host[128];
+        int port = 8765;
+        parse_ws_origin(ws_url, host, sizeof(host), &port);
+        if (host[0]) snprintf(fetch_url, sizeof(fetch_url), "http://%s:%d%s", host, port, url_path);
+    } else if (access(wav_path, R_OK) != 0) {
+        char host[128];
+        int port = 8765;
+        parse_ws_origin(ws_url, host, sizeof(host), &port);
+        if (host[0]) snprintf(fetch_url, sizeof(fetch_url), "http://%s:%d/sounds/%s.wav", host, port, name);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("mfd-client: sound fork");
+        return;
+    }
+    if (pid == 0) {
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) { dup2(devnull, STDIN_FILENO); if (devnull > 2) close(devnull); }
+
+        if (access(wav_path, R_OK) != 0) {
+            if (!fetch_url[0] || access("/usr/bin/curl", X_OK) != 0) {
+                fprintf(stderr, "mfd-client: sound file missing: %s\n", wav_path);
+                _exit(2);
+            }
+            mkdir(sound_dir, 0755);
+            char tmp_path[544];
+            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", wav_path);
+            pid_t cpid = fork();
+            if (cpid == 0) {
+                char *cargv[] = { "curl", "-fsS", "-m", "5", "-o", tmp_path, fetch_url, NULL };
+                execv("/usr/bin/curl", cargv);
+                _exit(127);
+            } else if (cpid > 0) {
+                int cst = 0;
+                waitpid(cpid, &cst, 0);
+                if (!WIFEXITED(cst) || WEXITSTATUS(cst) != 0 || rename(tmp_path, wav_path) != 0) {
+                    unlink(tmp_path);
+                    fprintf(stderr, "mfd-client: failed to download %s\n", fetch_url);
+                    _exit(3);
+                }
+            } else {
+                _exit(4);
+            }
+        }
+        char *argv[] = { "aplay", "-q", "-D", (char *)audio_dev, wav_path, NULL };
+        execv("/usr/bin/aplay", argv);
+        perror("mfd-client: exec aplay");
+        _exit(127);
+    }
+
+    g_sound_pid = pid;
+    snprintf(g_sound_name, sizeof(g_sound_name), "%s", name);
+    fprintf(stderr, "mfd-client: sound %s -> %s (%s) pid=%d\n", name, audio_dev, wav_path, (int)pid);
+}
 
 static int read_token_file(const char *path, char *buf, size_t cap) {
     FILE *f = fopen(path, "r");
@@ -169,6 +355,8 @@ int main(int argc, char **argv) {
     const char *token_file = NULL;
     const char *fb_dev = "/dev/fb0";
     const char *ppm_out = NULL;
+    const char *sound_dir = "/opt/mfd-client/sounds";
+    const char *audio_dev = "plughw:CARD=vc4hdmi,DEV=0";
     bool once = false;
 
     for (int i = 1; i < argc; i++) {
@@ -176,12 +364,14 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--client-id") == 0 && i + 1 < argc) client_id = argv[++i];
         else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) token_file = argv[++i];
         else if (strcmp(argv[i], "--fb") == 0 && i + 1 < argc) fb_dev = argv[++i];
+        else if (strcmp(argv[i], "--sound-dir") == 0 && i + 1 < argc) sound_dir = argv[++i];
+        else if (strcmp(argv[i], "--audio-device") == 0 && i + 1 < argc) audio_dev = argv[++i];
         else if (strcmp(argv[i], "--ppm") == 0 && i + 1 < argc) ppm_out = argv[++i];
         else if (strcmp(argv[i], "--once") == 0) once = true;
     }
 
     if (!ws_url || !token_file) {
-        fprintf(stderr, "Usage: %s --ws ws://host:port/ws --client-id ID --token-file PATH [--fb /dev/fb0] [--ppm out.ppm] [--once]\n", argv[0]);
+        fprintf(stderr, "Usage: %s --ws ws://host:port/ws --client-id ID --token-file PATH [--fb /dev/fb0] [--sound-dir DIR] [--audio-device DEV|none] [--ppm out.ppm] [--once]\n", argv[0]);
         return 2;
     }
 
@@ -235,12 +425,14 @@ int main(int argc, char **argv) {
         bool connected = false;
         fprintf(stderr, "mfd-client: connecting to %s as %s...\n", ws_url, client_id);
         if (mfd_ws_connect(&ws, ws_url, 5000) == 0) {
+            bool has_audio = audio_available(audio_dev);
             char hello[1024];
             snprintf(hello, sizeof(hello),
                      "{\"v\":1,\"t\":\"hello\",\"client_id\":\"%s\",\"token\":\"%s\",\"proto\":1,"
-                     "\"build\":\"mfd-client-c-0.4.3\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
-                     "\"caps\":{\"video\":[\"h264\"],\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
-                     client_id, token, fb.width, fb.height);
+                     "\"build\":\"mfd-client-c-0.4.4\",\"display\":{\"w\":%d,\"h\":%d,\"hz\":60,\"scale\":1.0},"
+                     "\"caps\":{\"video\":[\"h264\"],\"audio\":%s,\"max_streams\":1,\"fonts\":[16,20,24,28,32,40,56,88,120]}}",
+                     client_id, token, fb.width, fb.height,
+                     has_audio ? "[\"ecam_caution\",\"ecam_warning\"]" : "[]");
             if (mfd_ws_send_text(&ws, hello, strlen(hello)) == 0) {
                 connected = true;
                 backoff_s = 1;
@@ -389,6 +581,11 @@ int main(int argc, char **argv) {
                             alerts = act ? mfd_json_clone(act) : NULL;
                             dirty = true;
                             mfd_json_free(m);
+                        } else if (strcmp(t, "sound") == 0) {
+                            const char *sname = mfd_json_str(m, "name", "");
+                            const char *surl = mfd_json_str(m, "url", "");
+                            sound_play_async(sound_dir, audio_dev, sname, ws_url, surl);
+                            mfd_json_free(m);
                         } else {
                             mfd_json_free(m);
                         }
@@ -397,6 +594,7 @@ int main(int argc, char **argv) {
                 free(msg_str);
             }
 
+            sound_reap(false);
             now_ms = mono_ms();
 
             /* Local rotation */
@@ -482,6 +680,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    sound_reap(true);
     mfd_video_stop(&video);
     mfd_hal_free(&hal);
     for (int i = 0; i < MAX_PAGES; i++) mfd_json_free(cache[i].msg);
