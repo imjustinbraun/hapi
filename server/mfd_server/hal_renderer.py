@@ -1125,14 +1125,14 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
         c = r.get("cells") or {}
         f_off = bool(r.get("flash_off"))
         f_kind = str(r.get("flash_kind") or "")
-        is_pm25 = f_kind in ("pm25_warn", "pm25_caut")
+        is_pm25 = f_kind in ("pm25_warn", "pm25_caut", "ecowitt_warn", "ecowitt_caut")
         lvl_raw = str((c.get("lvl") or {}).get("t", "")).upper()
-        lvl = lvl_raw if lvl_raw else ("WARN" if f_kind == "pm25_warn" else ("CAUT" if f_kind == "pm25_caut" else "ADVS"))
+        lvl = lvl_raw if lvl_raw else ("WARN" if f_kind in ("pm25_warn", "ecowitt_warn") else ("CAUT" if f_kind in ("pm25_caut", "ecowitt_caut") else "ADVS"))
 
         # ECAM-style row highlight band for flashing PM2.5 caution/warning alerts
         if is_pm25:
             rbox = (int(x0 - 10), int(yy - 18), int(x1 + 10), int(yy + 18))
-            if f_kind == "pm25_warn":
+            if f_kind in ("pm25_warn", "ecowitt_warn"):
                 if not f_off:
                     d.rounded_rectangle(rbox, 5, fill="#3c0e11", outline="#ff4a4a", width=2)
                 else:
@@ -1148,7 +1148,7 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
         pw = spaced_len(d, lvl, fnt, 3) + 20
         lbox = (int(x0 + 70), int(yy - 15), int(x0 + 70 + pw), int(yy + 15))
         if is_pm25:
-            if f_kind == "pm25_warn":
+            if f_kind in ("pm25_warn", "ecowitt_warn"):
                 if not f_off:
                     d.rounded_rectangle(lbox, 5, fill="#ff4a4a")
                     stext(d, (x0 + 80, yy), lvl, fnt, "#140606", 3, "lm")
@@ -1185,7 +1185,7 @@ def _render_n1(widgets: list[dict], tz_name: str) -> tuple[Image.Image, str, lis
 
         item_t = str((c.get("item") or {}).get("t", "")).upper()[:40]
         if is_pm25:
-            if f_kind == "pm25_warn":
+            if f_kind in ("pm25_warn", "ecowitt_warn"):
                 item_col = "#ffd6d6" if not f_off else "#b07a7a"
             else:
                 item_col = "#ffe6b3" if not f_off else "#a88d5c"

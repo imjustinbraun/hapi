@@ -67,6 +67,29 @@ PM25_CAUTION_CLEAR = 20.0    # hysteresis clear; matches HA hvac_pm25_resume_ug
 PM25_WARNING = 75.0          # serious smoke spike (Dec 24: LR 110, Office 212 vs 50 stove puff)
 PM25_WARNING_CLEAR = 60.0    # hysteresis step-down from Warning to Caution
 _pm25_level: dict[str, int] = {}
+
+# Ecowitt WN1820B stale temperatures (Dec 24, 2026, Justin: "Can you add this as a
+# caution & warning on n1?" after the iPhone alert "Ecowitt temps are stale").
+# Source of truth is HA binary_sensor.ecowitt_data_stale (packages/hvac.yaml): on when any
+# WN1820B temperature is unavailable or its last_reported is older than 30 minutes, which is
+# when HVAC treats that room as missing. HA's phone alert fires once that sensor has been on
+# for 15 minutes.
+#   Level 2 CAUTION (amber): binary_sensor.ecowitt_data_stale is on.
+#   Level 3 WARNING (red):   it has been on for >= 15 minutes (same moment as the phone alert).
+# Both clear on the next evaluation after the sensor turns off (fresh data again).
+ECOWITT_STALE = "binary_sensor.ecowitt_data_stale"
+ECOWITT_WARNING_AFTER_S = 15 * 60
+ECOWITT_ROOMS = {
+    "sensor.wn1820b_indoor_temperature": "SUNROOM",
+    "sensor.wn1820b_temperature_1": "SE GUEST",
+    "sensor.wn1820b_temperature_2": "KITCHEN",
+    "sensor.wn1820b_temperature_3": "ATTIC",
+    "sensor.wn1820b_temperature_4": "GARAGE",
+    "sensor.wn1820b_temperature_5": "SW GUEST",
+    "sensor.wn1820b_temperature_6": "UP BATH",
+    "sensor.wn1820b_temperature_7": "DINING",
+    "sensor.wn1820b_temperature_8": "BASEMENT",
+}
 CO2_WARNING_PPM = 2000.0       # "CO2 beyond safe": sustained at or above this
 CO2_CLEAR_PPM = 1800.0
 FREEZE_F = 32.0
@@ -577,7 +600,7 @@ def classify_fields(text: str = "", who: str = "", source: str = "", item_id: st
     if src == "weather" or iid.startswith("wx_"):
         return "YARD"
     if src in ("ha", "protect") or (not src and iid.split(":", 1)[0] in (
-            "alarm_triggered", "co2_high", "pm25_warn", "pm25_caut", "snd", "det", "alarm_unavailable",
+            "alarm_triggered", "co2_high", "pm25_warn", "pm25_caut", "ecowitt_warn", "ecowitt_caut", "snd", "det", "alarm_unavailable",
             "unlocked", "offline", "ha_disconnected")):
         return "HOME"
     if src == "inbox" or iid.startswith("inbox:"):
@@ -725,6 +748,63 @@ def sunroom_fireplace_item(store, now: float, tz: ZoneInfo) -> "Item | None":
                 "AFTER 8:30 PM", now, "ha", category="HOME")
 
 
+def _ecowitt_age_text(minutes: float) -> str:
+    m = max(0, int(minutes))
+    if m < 60:
+        return f"{m}M"
+    if m < 48 * 60:
+        return f"{m // 60}H{m % 60:02d}M"
+    return f"{m // 1440}D"
+
+
+def ecowitt_stale_status(store, now: float) -> tuple[int, str, float, int]:
+    """Return (level, stale-room label, stale minutes, stale room count) for the WN1820B console.
+
+    level 0 = fresh, 2 = caution (HA stale flag on), 3 = warning (flag on >= 15 min).
+    """
+    st = _state(store, ECOWITT_STALE)
+    if st is None or st.state.lower() != "on":
+        return 0, "", 0.0, 0
+    since = st.last_changed_ts or now
+    level = 3 if now - since >= ECOWITT_WARNING_AFTER_S else 2
+    attrs = st.attributes or {}
+    ents = attrs.get("stale_entities") or []
+    if isinstance(ents, str):
+        ents = [e.strip().strip("'\"") for e in ents.strip("[]").split(",") if e.strip()]
+    names = [ECOWITT_ROOMS.get(str(e), str(e).replace("sensor.wn1820b_", "").upper()) for e in ents]
+    if not names:
+        label = "WN1820B"
+    elif len(names) >= len(ECOWITT_ROOMS):
+        label = "ALL ROOMS"
+    elif len(names) <= 2:
+        label = "+".join(names)
+    else:
+        label = f"{len(names)} ROOMS"
+    try:
+        age_min = float(attrs.get("max_age_min"))
+    except (TypeError, ValueError):
+        age_min = (now - since) / 60.0
+    if age_min >= 1500:          # HA uses 99999 s when a sensor has never reported
+        age_min = (now - since) / 60.0
+    return level, label, age_min, len(names)
+
+
+def ecowitt_stale_item(store, now: float) -> Item | None:
+    level, label, age_min, n_stale = ecowitt_stale_status(store, now)
+    if level == 0:
+        return None
+    st = _state(store, ECOWITT_STALE)
+    since = (st.last_changed_ts if st is not None else 0) or now
+    word = "WARNING" if level == 3 else "CAUTION"
+    text = f"ECOWITT {word}: {label} STALE {_ecowitt_age_text(age_min)}"
+    if len(text) > 36 and n_stale >= 2:
+        text = f"ECOWITT {word}: {n_stale} ROOMS STALE {_ecowitt_age_text(age_min)}"
+    if len(text) > 36:
+        text = f"ECOWITT {word}: WN1820B STALE {_ecowitt_age_text(age_min)}"
+    return Item("ecowitt_warn" if level == 3 else "ecowitt_caut", level, text, "HOME", "NOW", now, "ha",
+                episode=str(int(since)), category="HOME")
+
+
 def collect(store, cal, trello, tz_name: str, now: float | None = None,
             history: EventHistory | None = None) -> list[Item]:
     global _co2_warned, _last_collect_ts
@@ -764,6 +844,11 @@ def collect(store, cal, trello, tz_name: str, now: float | None = None,
             items.append(Item(f"pm25_warn:{eid}", 3, f"PM2.5 WARNING: {room} {round(v)} UG/M3", "HOME", "NOW", now, "ha", category="HOME"))
         elif lv == 2:
             items.append(Item(f"pm25_caut:{eid}", 2, f"PM2.5 CAUTION: {room} {round(v)} UG/M3", "HOME", "NOW", now, "ha", category="HOME"))
+
+    # Ecowitt WN1820B stale room temperatures (Dec 24, 2026, Justin)
+    eco = ecowitt_stale_item(store, now)
+    if eco is not None:
+        items.append(eco)
 
     hist = history if history is not None else HISTORY
     events = list(hist.events) if hist is not None else []
@@ -1086,8 +1171,8 @@ async def track_loop(server) -> None:
 
 
 def is_flashing_item(it: Item) -> bool:
-    """Rows that flash ECAM-style on N1: all Level 3 warnings plus PM2.5 Level 2 cautions."""
-    return it.level == 3 or it.id.startswith("pm25_caut:")
+    """Rows that flash ECAM-style on N1: all Level 3 warnings plus PM2.5 and Ecowitt Level 2 cautions."""
+    return it.level == 3 or it.id.startswith("pm25_caut:") or it.id == "ecowitt_caut"
 
 
 def pm25_alert_snapshot(store, cal, trello, tz_name) -> tuple[dict[str, int], str]:
@@ -1105,6 +1190,15 @@ def pm25_alert_snapshot(store, cal, trello, tz_name) -> tuple[dict[str, int], st
             levels[eid] = max(levels.get(eid, 0), 2)
             parts.append(it.text)
     return levels, "; ".join(parts)
+
+
+def ecowitt_alert_snapshot(store, cal, trello, tz_name) -> tuple[int, str]:
+    """Return (level, text) for the visible (not silenced/dismissed) Ecowitt stale alert."""
+    shown, _ = visible_items(collect(store, cal, trello, tz_name))
+    for it in shown:
+        if it.id in ("ecowitt_warn", "ecowitt_caut"):
+            return it.level, it.text
+    return 0, ""
 
 
 def flashing_active(store, cal, trello, tz_name) -> bool:

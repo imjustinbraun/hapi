@@ -2055,7 +2055,7 @@ def build_page_n1(
     rows = []
     for it in view:
         lc = level_color[it.level]
-        is_pm25 = it.id.startswith(("pm25_warn:", "pm25_caut:"))
+        is_pm25 = it.id.startswith(("pm25_warn:", "pm25_caut:")) or it.id in ("ecowitt_warn", "ecowitt_caut")
         is_flash = notif.is_flashing_item(it)
         blank = is_flash and flash_off and not is_pm25
         pm_dim = is_pm25 and is_flash and flash_off
@@ -2107,7 +2107,10 @@ def build_page_n1(
             row_obj["flash"] = True
             row_obj["flash_off"] = flash_off
             if is_pm25:
-                row_obj["flash_kind"] = "pm25_warn" if it.level == 3 else "pm25_caut"
+                if it.id.startswith("ecowitt_"):
+                    row_obj["flash_kind"] = "ecowitt_warn" if it.level == 3 else "ecowitt_caut"
+                else:
+                    row_obj["flash_kind"] = "pm25_warn" if it.level == 3 else "pm25_caut"
             else:
                 row_obj["flash_kind"] = "warn"
         rows.append(row_obj)

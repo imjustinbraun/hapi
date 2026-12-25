@@ -66,6 +66,8 @@ class MFDServer:
         self._pm25_prev_levels: dict[str, int] = {}
         self._pm25_init_done = False
         self._pm25_alert_seq = 0
+        self._ecowitt_prev_level = 0
+        self._ecowitt_init_done = False
         self._pm25_alert_info: dict = {
             "seq": 0, "active": False, "level": 0,
             "page_id": notif_mod.PAGE_ID, "hold_s": 0, "summary": "", "ts": 0,
@@ -231,7 +233,7 @@ class MFDServer:
     async def jump_clients_to_n1(
         self, level: int, summary: str, hold_s: int = 60, play_sound: bool = True
     ) -> list[str]:
-        """Immediately jump every connected carousel containing n1 to n1 on PM2.5 escalation,
+        """Immediately jump every connected carousel containing n1 to n1 on PM2.5 / Ecowitt escalation,
         and trigger the matching Airbus ECAM chime on display Pis with HDMI audio."""
         sound_name = "ecam_warning" if level >= 3 else "ecam_caution"
         silenced = self.is_warning_silenced()
@@ -278,7 +280,7 @@ class MFDServer:
                 log.warning("jump_clients_to_n1 %s failed: %s", cid, exc)
         if jumped:
             log.info(
-                "PM2.5 ECAM L%d jump -> n1 (hold=%ds, sound=%s, silenced=%s, audio_clients=%s) on %s: %s",
+                "ECAM L%d jump -> n1 (hold=%ds, sound=%s, silenced=%s, audio_clients=%s) on %s: %s",
                 level, hold_s, sound_name if play_sound else "none", silenced, chimed, jumped, summary,
             )
         return jumped
@@ -299,7 +301,8 @@ class MFDServer:
 
     async def _notif_flash_loop(self) -> None:
         """Flash active Level 3 warnings & PM2.5 Level 2 cautions on n1 every second, and
-        immediately jump carousels containing n1 whenever a PM2.5 sensor newly escalates."""
+        immediately jump carousels containing n1 whenever a PM2.5 sensor or the Ecowitt
+        stale-temperature alert newly escalates."""
         while True:
             now = time.time()
             await asyncio.sleep(notif_mod.FLASH_PERIOD_S - (now % notif_mod.FLASH_PERIOD_S) + 0.02)
@@ -326,6 +329,25 @@ class MFDServer:
                     elif not levels and self._pm25_alert_info.get("level", 0) != 0:
                         self._pm25_alert_info["level"] = 0
                         self._pm25_alert_info["summary"] = ""
+
+                # Ecowitt WN1820B stale temperatures: same jump + ECAM chime on escalation.
+                # The baseline is seeded on the first pass with HA connected, so an alert that
+                # is already active when the server (re)starts never chimes by itself.
+                eco_lv, eco_text = notif_mod.ecowitt_alert_snapshot(
+                    self.store, self.cal, self.trello, self.config.tz_name
+                )
+                if not self._ecowitt_init_done:
+                    if self.store.connected:
+                        self._ecowitt_prev_level = eco_lv
+                        self._ecowitt_init_done = True
+                        if eco_lv:
+                            log.info("Ecowitt stale alert already active at startup (L%d), baseline seeded: %s",
+                                     eco_lv, eco_text)
+                else:
+                    eco_escalated = eco_lv > self._ecowitt_prev_level
+                    self._ecowitt_prev_level = eco_lv
+                    if eco_escalated:
+                        await self.jump_clients_to_n1(eco_lv, eco_text, 60 if eco_lv >= 3 else 45)
 
                 # Displays whose rotation contains n1 (status page_id is only sent every 30 s).
                 viewers = [v for v in self.clients.values()
